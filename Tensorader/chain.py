@@ -17,6 +17,21 @@ from Tensorader.logging_utils import log
 logger = logging.getLogger("tensorader.chain")
 
 
+def blocks_until_weights_allowed(
+    blocks_since_last_update: int | None, rate_limit: int
+) -> int:
+    """Blocks to wait before ``set_weights``. ``0`` means the chain window is open.
+
+    Matches the SDK preflight: a missing LastUpdate or a non-positive rate limit
+    allows the call, and the chain accepts once ``blocks_since_last_update``
+    reaches ``rate_limit``.
+    """
+    if rate_limit <= 0 or blocks_since_last_update is None:
+        return 0
+    remaining = int(rate_limit) - int(blocks_since_last_update)
+    return remaining if remaining > 0 else 0
+
+
 class MetagraphView:
     """Thin adapter so callers can use ``.n`` / ``.hotkeys`` like the v10 metagraph."""
 
@@ -115,13 +130,19 @@ class ChainNeuron:
             netuid=self.netuid,
         )
 
-    def set_weights_from_scores(self) -> bool:
+    def set_weights_from_scores(self) -> str:
+        """Submit scores, or skip when the subnet weight window is still closed.
+
+        Returns ``weights_set``, ``weights_rate_limited``, ``weights_disabled``,
+        or ``weights_failed``. A rate limit is not a failure: the previous
+        on-chain weights stay in place until the window opens.
+        """
         if getattr(self.config, "disable_set_weights", False):
             log.info("set_weights disabled by config")
-            return False
+            return "weights_disabled"
         if self.scores.size == 0:
             log.warning("no scores to set")
-            return False
+            return "weights_failed"
         if np.isnan(self.scores).any():
             log.warning("scores contain NaN; replacing with zeros")
             self.scores = np.nan_to_num(self.scores, nan=0.0)
@@ -129,13 +150,16 @@ class ChainNeuron:
         norm = float(np.linalg.norm(self.scores, ord=1))
         if norm <= 0:
             log.warning("score L1 norm is zero; skipping set_weights")
-            return False
+            return "weights_failed"
         raw = (self.scores / norm).astype(float)
         uids = [i for i, w in enumerate(raw.tolist()) if w > 0]
         weights = [float(raw[i]) for i in uids]
         if not uids:
             log.warning("no positive weights after normalization")
-            return False
+            return "weights_failed"
+
+        if self._weight_rate_limit_remaining() > 0:
+            return "weights_rate_limited"
 
         intent = bt.SetWeights(
             netuid=self.netuid,
@@ -143,12 +167,49 @@ class ChainNeuron:
             weights=weights,
             version_key=self.spec_version,
         )
-        result = self.client.execute(intent, self.wallet)
+        try:
+            result = self.client.execute(intent, self.wallet)
+        except bt.ChainError as exc:
+            if exc.code == bt.ErrorCode.RATE_LIMITED:
+                log.warning("set_weights rate limited: %s", exc)
+                return "weights_rate_limited"
+            log.error("set_weights failed: %s", exc)
+            return "weights_failed"
         if result.success:
             log.info("set_weights ok: %s", result.message)
-            return True
+            return "weights_set"
         log.error("set_weights failed: %s", result.message)
-        return False
+        return "weights_failed"
+
+    def _weight_rate_limit_remaining(self) -> int:
+        """Blocks until this hotkey may set weights again. ``0`` means try now.
+
+        A failed read returns 0 so the extrinsic still runs and ``ChainError``
+        can report the chain's own reason.
+        """
+        try:
+            rate_limit = int(
+                self.client.hyperparameters.weights_rate_limit(netuid=self.netuid) or 0
+            )
+            since = self.client.epochs.blocks_since_last_update(
+                netuid=self.netuid, uid=int(self.uid)
+            )
+        except Exception as exc:  # noqa: BLE001
+            log.warning("weight rate-limit read failed; attempting set_weights: %s", exc)
+            return 0
+        if since is not None:
+            since = int(since)
+        remaining = blocks_until_weights_allowed(since, rate_limit)
+        if remaining > 0:
+            log.info(
+                "skip set_weights: netuid %s weights last set %s blocks ago; "
+                "rate limit is %s blocks. Retry in ~%s blocks.",
+                self.netuid,
+                since,
+                rate_limit,
+                remaining,
+            )
+        return remaining
 
     def _state_dir(self) -> Path:
         return Path(self.config.full_path)

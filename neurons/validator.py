@@ -101,13 +101,10 @@ class Validator(ChainNeuron):
             len(plan.uids),
             plan.uids,
         )
-        if not self.set_weights_from_scores():
-            if getattr(self.config, "disable_set_weights", False):
-                return "weights_disabled"
-            return "weights_failed"
-
-        self.save_state()
-        return "weights_set"
+        outcome = self.set_weights_from_scores()
+        if outcome in ("weights_set", "weights_rate_limited"):
+            self.save_state()
+        return outcome
 
 
 if __name__ == "__main__":
