@@ -1,12 +1,10 @@
+<div align="center">
 
+<img src="Tensorader/assets/logo.png" alt="Tensorader" width="160" height="160" />
 
-![Tensorader](Tensorader/assets/logo.png)
-
-# Tensorader - Decentralized AI Trading Intelligence
-
-[Tensorader](https://tensorader.com)
-
-
+# Tensorader - Decentralized AI Trading Intelligence 
+[Website](https://tensorader.com)
+</div>
 
 ---
 
@@ -50,16 +48,6 @@ cd subnet
 make install
 # or: python -m venv .venv && . .venv/bin/activate && pip install -e .
 ```
-
-
-
-#### Tests
-
-```bash
-make test
-```
-
-
 
 #### Miner
 
