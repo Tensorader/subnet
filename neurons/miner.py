@@ -39,7 +39,8 @@ class Miner(ChainNeuron):
 
     - Submits position intents to the Tensorader API over signed HTTPS.
     - Strategy is pluggable via --strategy <ClassName> or TENSORADER_STRATEGY.
-    - Polls the API for fill / exit status of tracked positions.
+    - Open, close, and cancel (unfilled orders only) are signed position commands.
+    - Polls the API for fill / exit / cancel status of tracked positions.
     - On-chain registration is enough; the API syncs miners from the metagraph.
     """
 
@@ -141,6 +142,8 @@ class Miner(ChainNeuron):
                         payload.get("quantity"),
                         payload.get("open_fee"),
                     )
+                elif etype == "position.open_cancelled":
+                    log.info("Unfilled order cancelled position_id=%s", position_id)
                 elif etype in {
                     "position.closed",
                     "position.take_profit_triggered",
@@ -178,7 +181,12 @@ class Miner(ChainNeuron):
             "open_position_count": self.open_position_count,
             "netuid": self.netuid,
         }
-        for intent in self.strategy.next_intents(context):
+        try:
+            intents = list(self.strategy.next_intents(context))
+        except Exception as exc:  # noqa: BLE001
+            log.error("Strategy tick failed: %s", exc)
+            return
+        for intent in intents:
             try:
                 resp = self.api.submit_position(intent.to_request())
                 position_id = resp.get("position_id")
@@ -195,7 +203,9 @@ class Miner(ChainNeuron):
                         log.info("Order filled immediately position_id=%s", position_id)
                 if intent.action == "open":
                     self.open_position_count += 1
-                elif intent.action == "close" and self.open_position_count > 0:
+                    if hasattr(self.strategy, "_opened"):
+                        self.strategy._opened = True
+                elif intent.action in {"close", "cancel"} and self.open_position_count > 0:
                     self.open_position_count -= 1
             except Exception as exc:  # noqa: BLE001
                 log.error("Position submit failed: %s", exc)

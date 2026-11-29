@@ -4,7 +4,8 @@ import hashlib
 import json
 import logging
 import uuid
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Optional
 from urllib.parse import urlparse
 
@@ -44,8 +45,12 @@ def new_uuid() -> str:
     return str(uuid.uuid4())
 
 
+def format_timestamp(moment: datetime) -> str:
+    return moment.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
 def utc_now() -> str:
-    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    return format_timestamp(datetime.now(timezone.utc))
 
 
 def build_signed_message(
@@ -96,6 +101,10 @@ class TensoraderAPIClient:
         self.contract_version = contract_version
         self.timeout = timeout
         self.session = session or requests.Session()
+        # server_utc - local_utc. Applied to signed timestamps so a skewed
+        # miner clock still falls inside the API's 30s window.
+        self._clock_offset = timedelta(0)
+        self._clock_checked = False
 
     def _url(self, path: str) -> str:
         if not path.startswith("/"):
@@ -114,8 +123,51 @@ class TensoraderAPIClient:
             return full[len("/api") :]
         return full
 
+    def _origin(self) -> str:
+        parsed = urlparse(self.base_url)
+        return f"{parsed.scheme}://{parsed.netloc}"
+
+    def sync_clock(self) -> None:
+        """Align signed timestamps to the API clock using the Date header."""
+        self._clock_checked = True
+        url = f"{self._origin()}{PATH_HEALTHZ}"
+        local_before = datetime.now(timezone.utc)
+        try:
+            response = self.session.get(
+                url,
+                headers={"Accept": "application/json"},
+                timeout=min(self.timeout, 10.0),
+            )
+        except requests.RequestException as exc:
+            logger.warning("Could not read API clock from %s: %s", url, exc)
+            return
+        local_after = datetime.now(timezone.utc)
+        date_header = response.headers.get("Date")
+        if not date_header:
+            logger.warning("API response from %s has no Date header", url)
+            return
+        try:
+            server_now = parsedate_to_datetime(date_header).astimezone(timezone.utc)
+        except (TypeError, ValueError, IndexError) as exc:
+            logger.warning("Unusable API Date header %r: %s", date_header, exc)
+            return
+        local_mid = local_before + (local_after - local_before) / 2
+        self._clock_offset = server_now - local_mid
+        skew = self._clock_offset.total_seconds()
+        if abs(skew) >= 5:
+            logger.warning(
+                "Local clock is %.0fs %s the API; signing with the server time",
+                abs(skew),
+                "behind" if skew > 0 else "ahead of",
+            )
+
+    def _timestamp(self) -> str:
+        if not self._clock_checked:
+            self.sync_clock()
+        return format_timestamp(datetime.now(timezone.utc) + self._clock_offset)
+
     def _headers(self, method: str, path: str, body: bytes, idempotency_key: str) -> dict[str, str]:
-        timestamp = utc_now()
+        timestamp = self._timestamp()
         nonce = new_uuid()
         message = build_signed_message(
             contract_version=self.contract_version,
@@ -155,6 +207,19 @@ class TensoraderAPIClient:
         response = self.session.request(
             method, url, data=body or None, headers=headers, timeout=self.timeout
         )
+        # Clock moved, or the first sample was stale. Resync once and resign.
+        if (
+            signed
+            and response.status_code == 400
+            and "expired_request" in (response.text or "")
+        ):
+            logger.warning("API rejected the request timestamp; resyncing clock and retrying")
+            self.sync_clock()
+            headers = {"Accept": "application/json"}
+            headers.update(self._headers(method, path, body, idempotency_key or new_uuid()))
+            response = self.session.request(
+                method, url, data=body or None, headers=headers, timeout=self.timeout
+            )
         return response
 
     def health(self) -> dict[str, Any]:

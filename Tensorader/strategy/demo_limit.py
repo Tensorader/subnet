@@ -1,9 +1,12 @@
 from __future__ import annotations
 
+import logging
 from decimal import Decimal, ROUND_DOWN
 
 from Tensorader.strategy.base import PositionIntent
 from Tensorader.strategy.prices import fetch_binance_price
+
+logger = logging.getLogger(__name__)
 
 
 class DemoLimitStrategy:
@@ -35,14 +38,17 @@ class DemoLimitStrategy:
         if self._opened or context.get("open_position_count", 0) > 0:
             return []
 
-        price = Decimal(fetch_binance_price(self.pair))
+        try:
+            price = Decimal(fetch_binance_price(self.pair))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("demo_limit skipped tick, no price for %s: %s", self.pair, exc)
+            return []
         take_profit = (price * (Decimal("1") + Decimal(str(self.take_profit_pct)))).quantize(
             Decimal("0.00000001"), rounding=ROUND_DOWN
         )
         stop_loss = (price * (Decimal("1") - Decimal(str(self.stop_loss_pct)))).quantize(
             Decimal("0.00000001"), rounding=ROUND_DOWN
         )
-        self._opened = True
         return [
             PositionIntent(
                 client_order_id=f"demo-{context.get('hotkey', 'miner')[:8]}",

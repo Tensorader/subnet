@@ -14,7 +14,7 @@ class PositionIntent:
     """Miner-local intent; the API client turns this into a PositionRequest."""
 
     client_order_id: str
-    action: str  # open | close
+    action: str  # open | close | cancel
     pair: str
     side: Optional[str] = None
     size: Optional[str] = None
