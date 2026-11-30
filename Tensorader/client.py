@@ -273,11 +273,39 @@ class TensoraderAPIClient:
         r.raise_for_status()
         return r.json()
 
+    def cancel_order(
+        self,
+        order_id: str,
+        *,
+        pair: str,
+        client_order_id: str,
+        idempotency_key: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Withdraw an unfilled order. ``order_id`` is the id returned by submit."""
+        return self.submit_position(
+            {
+                "client_order_id": client_order_id,
+                "action": "cancel",
+                "pair": pair,
+                "order_type": "limit",
+                "order_id": order_id,
+                "created_at": utc_now(),
+            },
+            idempotency_key=idempotency_key,
+        )
+
     def get_order(self, order_id: str) -> dict[str, Any]:
-        """Signed read of the caller's own order/position. ``order_id`` comes from submit."""
+        """Signed read of the caller's own order. ``order_id`` comes from submit.
+
+        Once the order has filled, the body includes ``position_id``.
+        """
         r = self._request("GET", _path_order(order_id), signed=True, idempotent=False)
         r.raise_for_status()
         return r.json()
+
+    def get_position(self, position_id: str) -> dict[str, Any]:
+        """Signed read of a filled position. ``position_id`` comes from the filled order."""
+        return self.get_order(position_id)
 
     def get_order_events(self, order_id: str, *, after_sequence: int = 0) -> dict[str, Any]:
         path = _path_order_events(order_id)

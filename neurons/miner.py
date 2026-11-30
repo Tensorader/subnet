@@ -93,6 +93,8 @@ class Miner(ChainNeuron):
                 continue
 
             new_status = events.get("status") or state.get("status")
+            if events.get("position_id"):
+                state["position_id"] = events["position_id"]
             for event in events.get("items") or []:
                 etype = event.get("event_type")
                 seq = int(event.get("sequence") or 0)
@@ -100,8 +102,9 @@ class Miner(ChainNeuron):
                 payload = event.get("payload") or {}
                 if etype == "position.open_filled":
                     log.info(
-                        "Order filled order_id=%s fill_price=%s quantity=%s fee=%s",
+                        "Order filled order_id=%s position_id=%s fill_price=%s quantity=%s fee=%s",
                         order_id,
+                        state.get("position_id"),
                         payload.get("fill_price"),
                         payload.get("quantity"),
                         payload.get("open_fee"),

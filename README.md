@@ -99,7 +99,117 @@ pm2 start neurons/validator.py \
 
 ## Mining
 
-After on-chain registration, the API discovers miners automatically by syncing the subnet metagraph (hotkey, coldkey, uid). Miners do **not** call `/miners/register`. They periodically run a pluggable strategy that emits zero or more position intents (open / close) over SR25519-signed HTTPS; fill and PnL are computed inside the simulation API against market feeds (e.g. Binance).
+After on-chain registration, the API discovers miners automatically by syncing the subnet metagraph (hotkey, coldkey, uid). Miner rows come from that sync. Each miner runs a pluggable strategy that emits zero or more signed position commands. The simulation API fills limits against live market feeds (for example Binance), marks open positions, and tracks equity.
+
+The bundled miner (`neurons/miner.py`) signs every request with the wallet hotkey. A custom client posts to the same routes. Base URL:
+
+```text
+https://tensorader.com/api/v1
+```
+
+Every command and every read of your own order or position is SR25519-signed HTTPS. The signature covers this message (newline-separated):
+
+```text
+TENSORADER
+<contract version>          # 0.1.0
+<METHOD>
+<path>                      # /v1/positions or /v1/positions/{id}
+<timestamp>                 # UTC, within 30s of the API clock
+<nonce>
+<idempotency key>           # required on POST; empty on GET
+<sha256 of the raw body>    # hash of empty bytes for GET
+```
+
+Send that signature in hex, with these headers:
+
+| Header | Use |
+| --- | --- |
+| `X-Tensorader-Hotkey` | Miner hotkey (ss58) |
+| `X-Tensorader-Timestamp` | UTC timestamp in the signed message |
+| `X-Tensorader-Nonce` | Fresh nonce |
+| `X-Tensorader-Contract` | `0.1.0` |
+| `X-Tensorader-Signature` | Hex signature of the message |
+| `Idempotency-Key` | Required on `POST /positions`. Reuse it to replay the same body safely |
+
+Supported pairs are `BTCUSDT` and `XAUUSDT`. `size` is a fraction of current funds in `(0, 1]`. Leverage is an integer from 1 to 10. `client_order_id` is unique per miner (`[A-Za-z0-9_.-]`, up to 64 characters).
+
+#### Submit an order
+
+`POST /positions` with `action` `open`. A resting limit comes back as `position_status: ordered`. A limit that crosses the market fills immediately and comes back as `opened`.
+
+```json
+{
+  "client_order_id": "btc-long-1",
+  "action": "open",
+  "pair": "BTCUSDT",
+  "order_type": "limit",
+  "side": "long",
+  "size": "0.05",
+  "limit_price": "90000.00000000",
+  "leverage": 2,
+  "take_profit": "94500.00000000",
+  "stop_loss": "88200.00000000",
+  "created_at": "2026-11-30T12:00:00Z"
+}
+```
+
+The response returns `order_id`. Keep it. Cancel and order lookup use this id. `position_id` is omitted while the order is still resting. If the limit fills immediately, `position_status` is `opened` and the same response includes `position_id` (the same value as `order_id`).
+
+```json
+{
+  "contract_version": "0.1.0",
+  "command_id": "…",
+  "order_id": "019a…",
+  "status": "accepted",
+  "position_status": "ordered",
+  "accepted_at": "2026-11-30T12:00:00Z"
+}
+```
+
+From a strategy, return a `PositionIntent` with `action="open"`. The miner posts it and stores `response["order_id"]`.
+
+#### Cancel an order
+
+Cancel only while the order is still unfilled (`ordered`). `POST /positions` again with `action` `cancel` and `order_id` set to the id from the submit response. The API withdraws the resting order, releases reserved margin, and returns `position_status: cancelled`.
+
+```json
+{
+  "client_order_id": "btc-long-1-cancel",
+  "action": "cancel",
+  "pair": "BTCUSDT",
+  "order_type": "limit",
+  "order_id": "<order_id>",
+  "created_at": "2026-11-30T12:05:00Z"
+}
+```
+
+A filled order is rejected with `order_not_cancellable` (HTTP 409). Close that position with `action` `close` and the same id.
+
+#### Check an order
+
+`GET /positions/{order_id}` with the same signature headers (`Idempotency-Key` omitted). The body includes `order_id`, `status`, pair, side, limit, reserved margin, and leverage.
+
+`status` values:
+
+| Status | Meaning |
+| --- | --- |
+| `ordered` | Resting, unfilled. This is the only status you can cancel |
+| `opened` | Filled. The body includes `position_id` |
+| `cancelled` | Unfilled order withdrawn |
+| `closed` | Position exited |
+| `liquidated` | Position liquidated |
+
+`GET /positions/{order_id}/events?after_sequence=0` returns the lifecycle (`position.open_requested`, `position.open_filled`, `position.open_cancelled`, and later exit events). Pass the last `sequence` you have already seen as `after_sequence`.
+
+A resting or cancelled order has `order_id` and no `position_id`. When `status` is `opened`, `closed`, or `liquidated`, the body includes `position_id`. That value equals `order_id`. Use it for the position read below.
+
+#### Check a position
+
+`GET /positions/{position_id}` with the `position_id` from the filled order. The same signature headers apply. A filled position includes `entry_price`, `quantity`, `open_fee`, `take_profit`, `stop_loss`, leverage, and `status: opened`.
+
+Public history of closed and liquidated trades is `GET /miners/{miner_id}/closed-positions` (unsigned). The live book `GET /miners/{miner_id}/positions` is not part of the miner flow; miners read their own orders and positions by id.
+
+#### Strategies
 
 Strategies live under `Tensorader/strategy/`, one module per class. Select a strategy by class name:
 

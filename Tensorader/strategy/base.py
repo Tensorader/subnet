@@ -22,6 +22,7 @@ class PositionIntent:
     take_profit: Optional[str] = None
     stop_loss: Optional[str] = None
     leverage: Optional[int] = None
+    order_id: Optional[str] = None
     position_id: Optional[str] = None
 
     def to_request(self) -> dict:
@@ -45,8 +46,10 @@ class PositionIntent:
                 body["take_profit"] = self.take_profit
             if self.stop_loss:
                 body["stop_loss"] = self.stop_loss
+        elif self.action == "cancel":
+            body["order_id"] = self.order_id or self.position_id
         else:
-            body["position_id"] = self.position_id
+            body["position_id"] = self.position_id or self.order_id
         return body
 
 
