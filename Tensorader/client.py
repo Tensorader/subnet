@@ -331,6 +331,7 @@ class TensoraderAPIClient:
         return r.json()
 
     def list_miners(self) -> list[dict[str, Any]]:
+        """Public performance rows. Validators score these fields locally."""
         r = self._request("GET", PATH_MINERS)
         r.raise_for_status()
         return r.json()

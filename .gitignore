@@ -165,5 +165,10 @@ cython_debug/
 
 testing/
 
+# Miner order/position book (../trades.json from neurons/)
+trades.json
+trades.json.tmp
+trades.json.bad
+
 # Editors
 .vscode/settings.json

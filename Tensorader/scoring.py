@@ -1,4 +1,4 @@
-"""Validator-local scoring (tas-score/1.0.0) over API equity histories."""
+"""Validator-local scoring (tas-score/1.2.0) over API miner performance."""
 
 from __future__ import annotations
 
@@ -22,6 +22,10 @@ RISK_ALPHA = 4.0
 RISK_POWER = 2.0
 EMA_INFLUENCE = 0.05
 EMA_REFERENCE_RETURN = 1.0
+IDLE_GRACE = timedelta(hours=3)
+IDLE_DECAY_WINDOW = timedelta(hours=8)
+# Ignore float dust smaller than one part in 100 million of funds.
+SAMPLE_EPS = 1e-8
 
 
 @dataclass
@@ -47,6 +51,19 @@ def _f(value: Decimal | float | str) -> float:
     return float(value)
 
 
+def idle_decay_factor(idle_for: Optional[timedelta]) -> float:
+    """Linear decay from 1 at the end of a 3 hour grace to 0 over the next 8 hours.
+
+    ``None`` means an opened position is held, so the score is not decayed.
+    """
+    if idle_for is None or idle_for <= IDLE_GRACE:
+        return 1.0
+    if idle_for >= IDLE_GRACE + IDLE_DECAY_WINDOW:
+        return 0.0
+    elapsed = (idle_for - IDLE_GRACE).total_seconds()
+    return 1.0 - elapsed / IDLE_DECAY_WINDOW.total_seconds()
+
+
 def _parse_dt(value: Optional[str]) -> Optional[datetime]:
     if not value:
         return None
@@ -55,39 +72,49 @@ def _parse_dt(value: Optional[str]) -> Optional[datetime]:
     return datetime.fromisoformat(value).astimezone(timezone.utc)
 
 
+def _return_samples(realized_return: float, unrealized_return: float) -> list[float]:
+    """Non-zero realized and open-book returns. Zeros are not wins or losses."""
+    return [r for r in (realized_return, unrealized_return) if abs(r) > SAMPLE_EPS]
+
+
 def compute_components(
-    balances: list[float],
-    daily_returns: list[float],
     *,
-    current_equity: float,
-    account_return: float,
-    latest_daily_risk: float,
+    initial_funds: float,
+    equity: float,
+    realized_pnl: float,
+    max_risk_percent: float,
+    drawdown_percent: float = 0.0,
+    daily_pnl_percent: float = 0.0,
+    daily_risk_percent: float = 0.0,
+    funds_ema: Optional[float] = None,
     last_accepted: Optional[datetime],
     registered_at: datetime,
     generated_at: datetime,
-    initial_balance: float,
+    position_open: bool = False,
+    idle_since: Optional[datetime] = None,
 ) -> dict[str, Any]:
-    if len(balances) < 1:
-        balances = [initial_balance, current_equity]
-    b0 = balances[0]
-    bn = balances[-1]
-    pnl_30 = (bn - b0) / b0 if b0 else 0.0
+    """Score one miner from account performance, not from an equity-bar series.
 
-    peak = balances[0]
-    dd_30 = 0.0
-    for b in balances:
-        if b > peak:
-            peak = b
-        if peak > 0:
-            dd = (peak - b) / peak
-            if dd > dd_30:
-                dd_30 = dd
+    Percent arguments are percent points (``25`` means 25%).
+    """
+    initial = initial_funds
+    unrealized = equity - initial - realized_pnl
+    if initial:
+        realized_return = realized_pnl / initial
+        unrealized_return = unrealized / initial
+        pnl_30 = realized_return + unrealized_return
+    else:
+        realized_return = 0.0
+        unrealized_return = 0.0
+        pnl_30 = 0.0
 
-    if daily_returns:
-        wins = sum(1 for r in daily_returns if r > 0)
-        win_rate_30 = wins / len(daily_returns)
-        gross_gain = sum(max(r, 0.0) for r in daily_returns)
-        gross_loss = sum(abs(min(r, 0.0)) for r in daily_returns)
+    dd_30 = max(max_risk_percent, drawdown_percent, 0.0) / 100.0
+    samples = _return_samples(realized_return, unrealized_return)
+    if samples:
+        wins = sum(1 for r in samples if r > 0)
+        win_rate_30 = wins / len(samples)
+        gross_gain = sum(max(r, 0.0) for r in samples)
+        gross_loss = sum(abs(min(r, 0.0)) for r in samples)
     else:
         win_rate_30 = 0.0
         gross_gain = 0.0
@@ -100,22 +127,9 @@ def compute_components(
     else:
         pf_30 = 0.0
 
-    c = balances[0]
-    for b in balances[1:]:
-        c = 0.3 * b + 0.7 * c
-    consistency_30 = (c - balances[0]) / balances[0] if balances[0] else 0.0
-
-    n = len(balances)
-    if n < 2 or b0 == 0:
-        trend_30 = 0.0
-    else:
-        xs = list(range(n))
-        x_bar = sum(xs) / n
-        b_bar = sum(balances) / n
-        num = sum((x - x_bar) * (b - b_bar) for x, b in zip(xs, balances))
-        den = sum((x - x_bar) ** 2 for x in xs)
-        slope = num / max(den, EPSILON)
-        trend_30 = slope / b0
+    ema = initial if funds_ema is None else funds_ema
+    consistency_30 = (ema - initial) / initial if initial else 0.0
+    trend_30 = daily_pnl_percent / 100.0
 
     mar = max(pnl_30, 0.0) / max(dd_30, EPSILON)
     phi_mar = MAR_MAX * mar / (mar + MAR_K)
@@ -133,11 +147,7 @@ def compute_components(
     rho_30 = math.exp(-RISK_ALPHA * (max(dd_30, 0.0) ** RISK_POWER))
     score_30 = rho_30 * (phi_mar + phi_wr + phi_consistency + phi_trend)
 
-    alpha_lt = 2.0 / (90 + 1)
-    ema = initial_balance
-    for close in balances:
-        ema = alpha_lt * close + (1.0 - alpha_lt) * ema
-    ema_return = (ema - initial_balance) / initial_balance if initial_balance else 0.0
+    ema_return = consistency_30
     if 1.0 + ema_return <= 0.000001:
         ema_multiplier = 0.95
     else:
@@ -149,20 +159,40 @@ def compute_components(
     inactive = (generated_at - last_cmd) > timedelta(hours=12)
     eliminated = False
     reason = None
-    if current_equity <= 0 or account_return <= -1:
+    if equity <= 0 or pnl_30 <= -1:
         eliminated = True
         reason = "ruin"
-    elif latest_daily_risk > 0.25:
+    elif daily_risk_percent / 100.0 > 0.25:
         eliminated = True
         reason = "daily_risk"
     elif inactive:
         eliminated = True
         reason = "inactivity"
 
-    raw_score = 0.0 if eliminated else max(ema_multiplier * score_30, 0.0)
+    if position_open or idle_since is None:
+        idle_for = None
+    else:
+        idle_for = generated_at - idle_since
+        if idle_for < timedelta(0):
+            idle_for = timedelta(0)
+    decay = idle_decay_factor(idle_for)
+
+    if eliminated:
+        raw_score = 0.0
+    else:
+        raw_score = max(ema_multiplier * score_30, 0.0) * decay
+        if decay == 0.0:
+            raw_score = 0.0
+            reason = "idle"
     return {
         "pnl_30": pnl_30,
+        "realized_return": realized_return,
+        "unrealized_return": unrealized_return,
         "max_drawdown_30": dd_30,
+        "max_risk_percent": max_risk_percent,
+        "drawdown_percent": drawdown_percent,
+        "daily_pnl_percent": daily_pnl_percent,
+        "daily_risk_percent": daily_risk_percent,
         "win_rate_30": win_rate_30,
         "profit_factor_30": pf_30,
         "consistency_30": consistency_30,
@@ -177,111 +207,28 @@ def compute_components(
         "ema_multiplier": ema_multiplier,
         "eliminated": eliminated,
         "reason": reason,
+        "idle_decay": decay,
+        "idle_hours": 0.0 if idle_for is None else idle_for.total_seconds() / 3600.0,
         "raw_score": raw_score,
         "scoring_version": SCORING_VERSION,
     }
 
 
 def allocate_weights(raw_scores: list[tuple[str, float]]) -> dict[str, float]:
+    """Weight each eligible miner by its share of the positive raw-score sum."""
     eligible = [(h, s) for h, s in raw_scores if s > 0]
-    eligible.sort(key=lambda x: (-x[1], x[0]))
-    n = len(eligible)
-    if n == 0:
+    total = sum(s for _, s in eligible)
+    if total <= 0:
         return {}
-    if n == 1:
-        return {eligible[0][0]: 1.0}
-
-    top_count = max(1, math.ceil(0.20 * n))
-    top = eligible[:top_count]
-    rest = eligible[top_count:]
-    weights: dict[str, float] = {}
-    top_sum = sum(s for _, s in top)
-    rest_sum = sum(s for _, s in rest)
-    for h, s in top:
-        weights[h] = 0.80 * s / top_sum if top_sum else 0.0
-    if rest:
-        for h, s in rest:
-            weights[h] = 0.20 * s / rest_sum if rest_sum else 0.0
-    else:
-        total = sum(weights.values())
-        if total:
-            weights = {h: w / total for h, w in weights.items()}
-    return weights
+    return {h: s / total for h, s in eligible}
 
 
-def _bar_close(raw: Any) -> float:
-    if isinstance(raw, dict):
-        value = raw.get("close")
-        if value is None:
-            value = raw.get("c")
-        return _f(value or 0)
-    return _f(raw)
-
-
-def _bar_high(raw: Any) -> float:
-    if isinstance(raw, dict):
-        value = raw.get("high")
-        if value is None:
-            value = raw.get("h")
-        if value is None:
-            return _bar_close(raw)
-        return _f(value)
-    return _f(raw)
-
-
-def _bar_low(raw: Any) -> float:
-    if isinstance(raw, dict):
-        value = raw.get("low")
-        if value is None:
-            value = raw.get("l")
-        if value is None:
-            return _bar_close(raw)
-        return _f(value)
-    return _f(raw)
-
-
-def _closes_from_equity_data(equity_data: list[Any]) -> list[float]:
-    return [_bar_close(x) for x in equity_data]
-
-
-def _max_drawdown_from_ohlc(equity_data: list[Any]) -> float:
-    """Peak-to-trough drawdown using bar highs as peaks and lows as troughs."""
-    peak = 0.0
-    dd = 0.0
-    for raw in equity_data:
-        high = _bar_high(raw)
-        low = _bar_low(raw)
-        peak = max(peak, high)
-        if peak > 0:
-            dd = max(dd, (peak - low) / peak)
-    return dd
-
-
-def _daily_returns_from_equity(
-    closes: list[float], start_time: Optional[datetime]
-) -> list[float]:
-    """Collapse 1m equity closes into UTC-day closes and return day-over-day returns."""
-    if not closes or start_time is None:
-        return []
-    by_day: dict[datetime, float] = {}
-    for i, equity in enumerate(closes):
-        ts = start_time + timedelta(minutes=i)
-        day = ts.replace(hour=0, minute=0, second=0, microsecond=0)
-        by_day[day] = equity
-    day_closes = [by_day[d] for d in sorted(by_day)]
-    if len(day_closes) < 2:
-        return []
-    out: list[float] = []
-    for prev, cur in zip(day_closes, day_closes[1:]):
-        out.append((cur - prev) / prev if prev else 0.0)
-    return out
-
-
-def score_equity_histories(
+def score_miner_performance(
     items: list[dict[str, Any]],
     *,
     now: Optional[datetime] = None,
 ) -> list[MinerScore]:
+    """Score ``GET /v1/miners`` rows. Equity candle history is ignored."""
     now = now or datetime.now(timezone.utc)
     scored: list[tuple[str, float, MinerScore]] = []
     for item in items:
@@ -289,43 +236,35 @@ def score_equity_histories(
         if not hotkey:
             continue
         initial = _f(item.get("initial_funds") or "10000")
-        current = _f(item.get("current_equity") or initial)
-        series_raw = item.get("equity_data") or []
-        closes = _closes_from_equity_data(series_raw) if series_raw else [initial, current]
-        start = _parse_dt(item.get("start_time"))
+        equity = _f(item.get("equity") or item.get("current_equity") or initial)
+        realized = _f(item.get("realized_pnl") or "0")
         registered = _parse_dt(item.get("registered_at")) or now
         last_accepted = _parse_dt(item.get("last_accepted_command_at"))
-        daily_risk = _f(item.get("daily_risk_percent") or "0") / 100.0
-        # Prefer API account PnL when provided (already marked-to-market).
-        if item.get("pnl_percent") is not None:
-            account_return = _f(item.get("pnl_percent")) / 100.0
-        else:
-            account_return = (current / initial) - 1 if initial else 0.0
-        daily_returns = _daily_returns_from_equity(closes, start)
+        position_open = int(item.get("opened_position_count") or 0) > 0
+        idle_since = _parse_dt(item.get("idle_since")) or _parse_dt(
+            item.get("last_position_closed_at")
+        )
+        if idle_since is None:
+            idle_since = registered
         components = compute_components(
-            closes,
-            daily_returns,
-            current_equity=current,
-            account_return=account_return,
-            latest_daily_risk=daily_risk,
+            initial_funds=initial,
+            equity=equity,
+            realized_pnl=realized,
+            max_risk_percent=_f(item.get("max_risk_percent") or "0"),
+            drawdown_percent=_f(item.get("drawdown_percent") or "0"),
+            daily_pnl_percent=_f(item.get("daily_pnl_percent") or "0"),
+            daily_risk_percent=_f(item.get("daily_risk_percent") or "0"),
+            funds_ema=_f(item.get("funds_ema_1d") or initial),
             last_accepted=last_accepted,
             registered_at=registered,
             generated_at=now,
-            initial_balance=initial,
+            position_open=position_open,
+            idle_since=idle_since,
         )
-        ohlc_dd = _max_drawdown_from_ohlc(series_raw) if series_raw else 0.0
-        api_max_risk = _f(item.get("max_risk_percent") or "0") / 100.0
-        api_drawdown = _f(item.get("drawdown_percent") or "0") / 100.0
-        components["max_drawdown_30"] = max(
-            float(components["max_drawdown_30"]), ohlc_dd, api_max_risk, api_drawdown
-        )
-        components["api_pnl_percent"] = _f(item.get("pnl_percent") or account_return * 100)
-        components["api_max_risk_percent"] = _f(item.get("max_risk_percent") or "0")
-        components["api_drawdown_percent"] = _f(item.get("drawdown_percent") or "0")
-        components["api_daily_pnl_percent"] = _f(item.get("daily_pnl_percent") or "0")
         components["registered_at"] = registered.isoformat()
         components["running_seconds"] = int(item.get("running_seconds") or 0)
         components["open_position_count"] = int(item.get("open_position_count") or 0)
+        components["opened_position_count"] = int(item.get("opened_position_count") or 0)
 
         uid = item.get("miner_uid")
         try:

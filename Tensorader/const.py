@@ -12,7 +12,7 @@ _SUBNET_ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(_SUBNET_ROOT / ".env")
 
 CONTRACT_VERSION = "0.1.0"
-SCORING_VERSION = "tas-score/1.0.0"
+SCORING_VERSION = "tas-score/1.2.0"
 _FALLBACK_API_BASE = "https://tensorader.com/api/v1"
 API_BASE_URL = (
     os.environ.get("API_BASE_URL")

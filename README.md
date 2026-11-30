@@ -17,11 +17,11 @@
 
 ## Intro
 
-Tensorader is a Bittensor subnet for simulated algorithmic trading. Miners submit signed position intents to a shared simulation API; the API marks positions to live market feeds, tracks equity, and publishes score snapshots. Validators consume those snapshots and set on-chain weights.
+Tensorader is a Bittensor subnet for simulated algorithmic trading. Miners submit signed position intents to a shared simulation API; the API marks positions to live market feeds and tracks equity. Validators score each miner's live performance locally (`tas-score/1.2.0`) and set on-chain weights. The API publishes the same formula as score snapshots for the dashboard.
 
 Positions travel over **signed HTTPS** to the Tensorader API. Neurons target **Bittensor 11** (`SyncClient` + `SetWeights`); the old Axon/Dendrite/Synapse stack is not used.
 
-The simulation contract is versioned (`0.1.0` / scoring `tas-score/1.0.0`). Public API base:
+The simulation contract is versioned (`0.1.0` / scoring `tas-score/1.2.0`). Public API base:
 
 ```text
 https://tensorader.com/api/v1
@@ -84,6 +84,8 @@ pm2 start neurons/validator.py \
     # --subtensor.network test
 ```
 
+The validator loads `API_BASE_URL` from `subnet/.env`, fetches `GET /miners`, and scores those performance rows locally (`tas-score/1.2.0`). It does not read `/miners/equity-histories`. Eligible raw scores are normalized and submitted with `set_weights`. If no miner is eligible, `set_weights` is skipped.
+
 
 
 #### Configure
@@ -131,7 +133,7 @@ Send that signature in hex, with these headers:
 | `X-Tensorader-Signature` | Hex signature of the message |
 | `Idempotency-Key` | Required on `POST /positions`. Reuse it to replay the same body safely |
 
-Supported pairs are `BTCUSDT` and `XAUUSDT`. `size` is a fraction of current funds in `(0, 1]`. Leverage is an integer from 1 to 10. `client_order_id` is unique per miner (`[A-Za-z0-9_.-]`, up to 64 characters).
+Supported pairs are `BTCUSDT` and `XAUUSDT`. `size` is a fraction of current funds in `(0, 1]`. Leverage is an integer from 1 to 10. Position exposure, `size × leverage`, must be strictly more than 1% of current funds and strictly less than half of current funds (so `0.01` at 1× is rejected, `0.02` at 1× is accepted, `0.05` at 10× is rejected, `0.04` at 10× is accepted). `client_order_id` is unique per miner (`[A-Za-z0-9_.-]`, up to 64 characters).
 
 #### Submit an order
 
@@ -166,7 +168,7 @@ The response returns `order_id`. Keep it. Cancel and order lookup use this id. `
 }
 ```
 
-From a strategy, return a `PositionIntent` with `action="open"`. The miner posts it and stores `response["order_id"]`.
+From a strategy, return a `PositionIntent` with `action="open"`. The miner posts it, stores `response["order_id"]`, and writes that response under `add` in [`trades.json`](#local-trade-book).
 
 #### Cancel an order
 
@@ -183,7 +185,7 @@ Cancel only while the order is still unfilled (`ordered`). `POST /positions` aga
 }
 ```
 
-A filled order is rejected with `order_not_cancellable` (HTTP 409). Close that position with `action` `close` and the same id.
+A filled order is rejected with `order_not_cancellable` (HTTP 409). Close that position with `action` `close` and the same id. A successful cancel or close is recorded under `delete` in [`trades.json`](#local-trade-book).
 
 #### Check an order
 
@@ -208,6 +210,44 @@ A resting or cancelled order has `order_id` and no `position_id`. When `status` 
 `GET /positions/{position_id}` with the `position_id` from the filled order. The same signature headers apply. A filled position includes `entry_price`, `quantity`, `open_fee`, `take_profit`, `stop_loss`, leverage, and `status: opened`.
 
 Public history of closed and liquidated trades is `GET /miners/{miner_id}/closed-positions` (unsigned). The live book `GET /miners/{miner_id}/positions` is not part of the miner flow; miners read their own orders and positions by id.
+
+#### Local trade book
+
+The bundled miner writes every successful order and position API response to `trades.json` at the subnet repo root (`../trades.json` from `neurons/`). The file is created when the miner starts, so you can open it in the subnet tree and watch the book change. It is gitignored.
+
+Orders are keyed by `order_id` under three operations:
+
+| Op | When it is written |
+| --- | --- |
+| `add` | An `open` command is accepted |
+| `update` | A later events read shows a fill or another non-terminal change |
+| `delete` | A `close` or `cancel` is accepted, or the order reaches `closed`, `cancelled`, or `liquidated` |
+
+Each entry keeps the API body as `response`, plus `recorded_at` and the highest event `sequence` seen for that order. A later write for the same order and operation replaces the previous entry. `update` is skipped once the order is under `delete`.
+
+```json
+{
+  "add": {
+    "019a…": {
+      "order_id": "019a…",
+      "recorded_at": "2026-11-30T21:00:00Z",
+      "sequence": 0,
+      "response": {
+        "contract_version": "0.1.0",
+        "command_id": "…",
+        "order_id": "019a…",
+        "status": "accepted",
+        "position_status": "ordered",
+        "accepted_at": "2026-11-30T21:00:00Z"
+      }
+    }
+  },
+  "update": {},
+  "delete": {}
+}
+```
+
+On startup the miner reloads orders that are in `add` or `update` and not in `delete`, and continues polling them. Terminal statuses are not resumed.
 
 #### Strategies
 
@@ -234,44 +274,51 @@ One machine can run multiple miners with different hotkeys (separate processes /
 
 #### Testnet
 
-Testnet can be used for connection testing (`--subtensor.network test`). Point `API_BASE_URL` in `subnet/.env` at a reachable simulation API. Strategy quality is evaluated from API score snapshots, not from Synapse responses.
+Testnet can be used for connection testing (`--subtensor.network test`). Point `API_BASE_URL` in `subnet/.env` at a reachable simulation API. Strategy quality is the validator’s local score of API miner performance (`tas-score/1.2.0`).
 
 ## Scoring
 
-There is no single “best” trading style. The API stores miner actions, status, and 1m equity OHLC histories. Validators fetch `/miners/equity-histories` (OHLC bars plus pnl%, max risk / drawdown, registration time, and related account fields), score locally (`scoring_version = tas-score/1.0.0`), bind by `miner_uid` (fallback: hotkey), then set on-chain weights. The API syncs resulting metagraph incentives back into Mongo as each miner’s `weight`. If scoring finds **zero eligible miners**, validators **skip** `set_weights` (safe no-weight policy).
+There is no single “best” trading style. The API stores miner actions, status, and performance. Validators fetch `GET /miners`, score locally (`scoring_version = tas-score/1.2.0`), bind by `miner_uid` (fallback: hotkey), then set on-chain weights. The API syncs resulting metagraph incentives back into Mongo as each miner’s `weight`. If scoring finds **zero eligible miners**, validators **skip** `set_weights` (safe no-weight policy). Equity candles (`/miners/equity-histories`) are for charts. They are not scoring inputs.
 
-Each miner receives a non-negative **raw** score from the retained 1m equity closes (the API keeps at most 30 days). **Bₜ** is the close of bar t, **B₀** the oldest close in that series, and **Bₙ** the latest. If the history is empty, the series is `[I, E]`, where **I** is initial funds (default 10 000) and **E** is current equity.
+Each miner row supplies the fields the formula reads: `initial_funds`, `equity`, `realized_pnl`, `max_risk_percent`, `drawdown_percent`, `daily_pnl_percent`, `daily_risk_percent`, `funds_ema_1d`, `registered_at`, `last_accepted_command_at`, `opened_position_count`, and `idle_since`. The row also carries `unrealized_pnl`, `balance`, and `open_position_count`. Those three are not separate inputs.
 
-Daily inputs collapse those closes to UTC days. **Dᵢ** is the last close of each UTC day, and
+How a row is read:
+
+- `initial_funds` defaults to 10 000 when missing. `equity` falls back to `current_equity`, then to initial funds. `realized_pnl` defaults to 0.
+- Open-book PnL is `equity − initial_funds − realized_pnl`. The published `unrealized_pnl` is that same quantity. The formula recomputes it and does not read the field.
+- `balance` is spendable cash after margin locked in opened positions. Equity is already initial funds plus realized PnL plus open-book PnL, so balance is not scored again.
+- `max_risk_percent`, `drawdown_percent`, `daily_pnl_percent`, and `daily_risk_percent` are percent points. `25` means 25% and is divided by 100 before use.
+- `funds_ema_1d` missing uses initial funds.
+- `opened_position_count` is filled positions only. Missing or 0 means the book is flat. `open_position_count` includes resting orders and does not stop idle decay.
+- `idle_since` falls back to `last_position_closed_at`, then to `registered_at`. It is the last close or liquidation, or registration when the miner has never held a position.
+
+Three rules sit on top of that performance score:
+
+- **Exposure.** A new order is rejected (`exposure_limit`) unless `size × leverage` is strictly more than 1% of current funds and strictly less than half of current funds. `size` is a fraction of funds in `(0, 1]`, and leverage is an integer from 1 to 10. `0.01` at 1× is `0.01` and is rejected. `0.02` at 1× is `0.02` and is accepted. `0.05` at 10× is `0.50` and is rejected. `0.04` at 10× is `0.40` and is accepted.
+- **Idle decay.** With no opened position, the score stays whole for 3 hours from `idle_since`, then falls in a straight line to zero over the next 8 hours (zero at 11 hours). An opened position keeps the full score.
+- **Weights.** Eligible miners share emissions in proportion to raw score.
+
+Each miner receives a non-negative **raw** score from the live account. **I** is `initial_funds` (default 10 000). **E** is `equity`. **R** is `realized_pnl`. **U = E − I − R** is the open-book PnL. **M** is `funds_ema_1d`, the account’s equity EMA.
 
 ```math
-rᵢ = (Dᵢ − Dᵢ₋₁) / Dᵢ₋₁     (0 when Dᵢ₋₁ = 0)
-```
+pnl₃₀ = (E − I) / I                 (0 when I = 0)
+realized_return = R / I
+unrealized_return = U / I
 
-With fewer than two distinct days, the return list is empty.
+dd₃₀ = max(max_risk_percent, drawdown_percent, 0) / 100
 
-```math
-pnl₃₀ = (Bₙ − B₀) / B₀          (0 when B₀ = 0)
+S = { realized_return, unrealized_return } where |s| > 10⁻⁸
 
-dd₃₀  = max over t of (Pₜ − Bₜ) / Pₜ
-Pₜ = max of closes up to t; a non-positive peak is skipped
-
-G⁺ = Σ max(rᵢ, 0),    G⁻ = Σ |min(rᵢ, 0)|
+G⁺ = Σ max(s, 0),    G⁻ = Σ |min(s, 0)|    over s ∈ S
 
 pf₃₀ = G⁺ / G⁻                  when G⁻ > 0
        10                       when G⁻ = 0 and G⁺ > 0
        0                        otherwise
 
-wr₃₀ = |{ rᵢ > 0 }| / |{ rᵢ }|  (0 when there are no daily returns)
+wr₃₀ = |{ s ∈ S : s > 0 }| / |S|    (0 when S is empty)
 
-c₀ = B₀
-cₜ = 0.3 · Bₜ + 0.7 · cₜ₋₁      for t = 1 … n
-cons = (cₙ − B₀) / B₀           (0 when B₀ = 0)
-
-trend₃₀ = 0                     when fewer than 2 closes, or B₀ = 0
-          β / B₀                otherwise
-β = Σ (x − x̄)(B − B̄) / max( Σ (x − x̄)² , ε )
-x = 0, 1, …, n                  (n is the index of Bₙ)
+cons = (M − I) / I                  (0 when I = 0)
+trend₃₀ = daily_pnl_percent / 100
 
 mar   = max(pnl₃₀, 0) / max(dd₃₀, ε)
 
@@ -292,63 +339,70 @@ g_pf  = 1 / (1 + e^(−ln p))  =  p / (p + 1)
 score₃₀ = ρ₃₀ · (φ_mar + φ_wr + φ_cons + φ_trend)
 ```
 
-**cons** is the return of an EMA (α = 0.3) of the closes against **B₀**. **trend₃₀** is the OLS slope of closes against the bar index, divided by **B₀**. **g_pf** is the logistic of ln(p), which simplifies to p / (p + 1). MAR and ρ use the close-path **dd₃₀**. The stored `max_drawdown_30` is the maximum of that close-path value, the intrabar drawdown (running peak of bar highs versus bar lows), and the API `max_risk_percent` and `drawdown_percent` divided by 100.
+**dd₃₀** is the account’s worst peak-to-equity loss (`max_risk_percent`) or the live `drawdown_percent` when that is deeper. Both MAR and ρ use that figure. Win rate and profit factor use the realized book and the open book as two returns, so a closed loss is not hidden by an open gain. A return whose absolute value is at most 10⁻⁸ is left out of **S**. **cons** is the return of `funds_ema_1d` against initial funds. **trend₃₀** is today’s equity return, `daily_pnl_percent / 100`. **g_pf** is the logistic of ln(p), which simplifies to p / (p + 1).
 
-A span-90 EMA of the same closes, seeded at initial funds, scales the score. The update runs once per close, including **B₀**:
+The same EMA return scales the score:
 
 ```math
-α_ema = 2 / 91
-M₀ = I
-M ← α_ema · Bₜ + (1 − α_ema) · M
+R_ema = (M − I) / I                 (0 when I = 0)
 
-R = (M − I) / I                     (0 when I = 0)
-
-m_ema = 0.95                        when 1 + R ≤ 10⁻⁶
-        1 + λ · clamp( ln(1+R) / ln(1 + R_ref) , −1, 1 )
+m_ema = 0.95                        when 1 + R_ema ≤ 10⁻⁶
+        1 + λ · clamp( ln(1+R_ema) / ln(1 + R_ref) , −1, 1 )
                                     otherwise
 
-raw = 0                             when eliminated
-      max(m_ema · score₃₀, 0)       otherwise
+raw_base = max(m_ema · score₃₀, 0)
 ```
 
-Constants in live code (`tas-score/1.0.0`):
+Idle decay applies only while the miner has no opened position. A resting order does not count as opened. The idle clock starts at the last close or liquidation, or at registration when the miner has never held a position.
+
+```math
+t_idle = now − t_anchor
+
+d = 1                              when a position is opened, or t_idle ≤ 3h
+    1 − (t_idle − 3h) / 8h         when 3h < t_idle < 11h
+    0                              when t_idle ≥ 11h
+
+raw = 0                            when eliminated, or d = 0
+      raw_base · d                 otherwise
+```
+
+At exactly 3 hours the score is still the full `raw_base`. It then falls in a straight line and reaches 0 at 11 hours. A fully decayed miner is not eligible (`reason = idle`) until they open a position again.
+
+Constants in live code (`tas-score/1.2.0`):
 
 ```math
 ε = 10⁻⁹
+sample cutoff = 10⁻⁸
 M_mar = 3,    K_mar = 2
 C_max = 1,    K_c = 0.5,    C_pen = 2
 T_max = 0.5,  T_scale = 0.05
 α = 4,        p = 2
 λ = 0.05,     R_ref = 1
+T_grace = 3 h,   T_decay = 8 h
 ```
 
 Elimination sets **raw = 0**. A miner is eliminated when any of these holds:
 
-- **ruin** — current equity ≤ 0, or account return ≤ −1. Account return is `pnl_percent / 100` when the API sends it, and **E / I − 1** otherwise.
+- **ruin** — equity ≤ 0, or **pnl₃₀** ≤ −1. That return is **(E − I) / I**, which is realized PnL plus unrealized PnL over initial funds.
 - **daily risk** — `daily_risk_percent / 100` > 0.25 (today’s peak-to-current equity drawdown). A value of exactly 0.25 stays eligible.
 - **inactivity** — more than 12 hours since the last accepted command, or since registration when no command has been accepted. A gap of exactly 12 hours stays eligible.
 
-Eligible miners are those with **raw > 0**, ordered by raw score descending and hotkey ascending. **N** is that count, and **sᵢ** are those raw scores. Everyone else has weight 0 and is left out of **N**.
+Eligible miners are those with **raw > 0**. Everyone else has weight 0. Weights are each eligible score divided by the sum of eligible scores:
 
 ```math
-N = 0  →  no weights; set_weights is skipped
-N = 1  →  w = 1
+Σ = Σ sⱼ over eligible miners
 
-K = max(1, ceil(0.20 · N))
-Top = the first K eligible miners
-
-wᵢ = 0.80 · sᵢ / Σ_{j in Top} sⱼ         when i ∈ Top
-     0.20 · sᵢ / Σ_{j ∉ Top} sⱼ          when i ∉ Top
+Σ = 0  →  no weights; set_weights is skipped
+wᵢ = sᵢ / Σ
 ```
 
+After binding to metagraph UIDs (`miner_uid` when that slot still holds the miner hotkey, otherwise the hotkey’s index), the bound weights are divided by their sum again. Chain submission quantizes them to `u16`.
 
-When the non-top set is empty, the top weights are divided by their sum so they add to 1. After binding to metagraph UIDs (`miner_uid` when that slot still holds the miner hotkey, otherwise the hotkey’s index), the bound weights are divided by their sum again. Chain submission quantizes them to `u16`.
-
-These formulas are what `Tensorader/scoring.py` computes from `/miners/equity-histories`.
+These formulas are what `Tensorader/scoring.py` computes from `GET /miners`.
 
 #### Performance
 
-Miners are encouraged to build strategies that compound edge under drawdown constraints, not one-shot speculative opens. Start from `DemoLimitStrategy`, then replace it with your own module under `Tensorader/strategy/`. Use the public dashboard and score snapshots to compare equity paths across miners.
+Miners are encouraged to keep a position open inside the exposure cap and to compound edge under the drawdown constraints. A flat book starts losing score after 3 hours and is unscored after 11 hours. Realized losses still count against win rate and profit factor while a position is open. Start from `DemoLimitStrategy`, then replace it with your own module under `Tensorader/strategy/`. Use the public dashboard and score snapshots to compare miners. The API builds those snapshots from the same account fields, not from equity candles.
 
 ## Disclaimer
 

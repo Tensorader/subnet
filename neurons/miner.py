@@ -30,6 +30,7 @@ from Tensorader.cli import parse_config, resolve_strategy_name
 from Tensorader.client import TensoraderAPIClient
 from Tensorader.const import MINER_LOOP_SECONDS
 from Tensorader.logging_utils import log, setup_logging
+from Tensorader.managed import TERMINAL_STATUSES, ManagedOrders
 from Tensorader.strategy import load_strategy
 
 
@@ -41,6 +42,7 @@ class Miner(ChainNeuron):
     - Strategy is pluggable via --strategy <ClassName> or TENSORADER_STRATEGY.
     - Open, close, and cancel (unfilled orders only) are signed position commands.
     - Tracks each order by the order_id returned when the API accepts it.
+    - Writes each API response to ../trades.json (subnet/trades.json) as add, update, or delete.
     - On-chain registration is enough; the API syncs miners from the metagraph.
     """
 
@@ -64,15 +66,21 @@ class Miner(ChainNeuron):
             return bytes(sig).hex()
 
         self.api = TensoraderAPIClient(self.api_base, hotkey, sign_fn)
-        self.open_position_count = 0
-        self._tracked: dict[str, dict] = {}
+        # neurons/miner.py -> ../trades.json at the subnet repo root.
+        self.managed = ManagedOrders((_NEURONS_ROOT / "../trades.json").resolve())
+        if not self.managed.path.is_file():
+            self.managed.save()
+        self._tracked: dict[str, dict] = self.managed.active()
+        self.open_position_count = len(self._tracked)
         log.info(
-            "Miner ready uid=%s hotkey=%s api=%s strategy=%s "
+            "Miner ready uid=%s hotkey=%s api=%s strategy=%s managed=%s tracked=%s "
             "(API miner row comes from metagraph sync)",
             self.uid,
             hotkey,
             self.api_base,
             self.strategy.name,
+            self.managed.path,
+            len(self._tracked),
         )
 
     def _track_order(self, order_id: str, status: str) -> None:
@@ -125,6 +133,9 @@ class Miner(ChainNeuron):
                         payload.get("realized_pnl"),
                     )
 
+            changed = bool(events.get("items")) or (
+                bool(new_status) and new_status != state.get("status")
+            )
             if new_status and new_status != state.get("status"):
                 log.info(
                     "Order status %s -> %s order_id=%s",
@@ -134,9 +145,12 @@ class Miner(ChainNeuron):
                 )
                 state["status"] = new_status
 
-            if new_status in {"closed", "cancelled", "liquidated"}:
+            if new_status in TERMINAL_STATUSES:
+                self.managed.record("delete", events, order_id=order_id)
                 self._tracked.pop(order_id, None)
             else:
+                if changed:
+                    self.managed.record("update", events, order_id=order_id)
                 open_count += 1
 
         self.open_position_count = open_count
@@ -165,7 +179,13 @@ class Miner(ChainNeuron):
                     order_id,
                     position_status,
                 )
-                if order_id:
+                if intent.action == "open":
+                    self.managed.record("add", resp, order_id=order_id)
+                elif intent.action in {"close", "cancel"}:
+                    self.managed.record(
+                        "delete", resp, order_id=order_id or intent.order_id or intent.position_id
+                    )
+                if order_id and intent.action == "open":
                     self._track_order(order_id, position_status)
                     if position_status == "opened":
                         log.info("Order filled immediately order_id=%s", order_id)
@@ -173,8 +193,11 @@ class Miner(ChainNeuron):
                     self.open_position_count += 1
                     if hasattr(self.strategy, "_opened"):
                         self.strategy._opened = True
-                elif intent.action in {"close", "cancel"} and self.open_position_count > 0:
-                    self.open_position_count -= 1
+                elif intent.action in {"close", "cancel"}:
+                    if order_id:
+                        self._tracked.pop(order_id, None)
+                    if self.open_position_count > 0:
+                        self.open_position_count -= 1
             except Exception as exc:  # noqa: BLE001
                 log.error("Position submit failed: %s", exc)
 

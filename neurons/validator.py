@@ -4,11 +4,11 @@
 
 """Tensorader validator — Bittensor 11.
 
-Fetches miner equity histories from the simulation API, scores locally
-(tas-score/1.0.0), and emits weights via bt.SetWeights.
+Fetches miner performance from the simulation API, scores locally
+(tas-score/1.2.0), and emits weights via bt.SetWeights.
 
-The API stores actions/status/equity; validators own scoring. The API later
-syncs resulting on-chain incentives back into Mongo.
+The API stores actions, status, and performance; validators own scoring.
+The API later syncs resulting on-chain incentives back into Mongo.
 """
 
 from __future__ import annotations
@@ -31,12 +31,12 @@ from Tensorader.cli import parse_config
 from Tensorader.client import TensoraderAPIClient
 from Tensorader.const import SAFE_NO_WEIGHT_POLICY, VALIDATOR_LOOP_SECONDS
 from Tensorader.logging_utils import log, setup_logging
-from Tensorader.scoring import plan_weights_from_scores, score_equity_histories
+from Tensorader.scoring import plan_weights_from_scores, score_miner_performance
 from Tensorader.scoring_consumer import scatter_scores
 
 
 class Validator(ChainNeuron):
-    """Score miners from API equity history and set on-chain weights."""
+    """Score miners from API performance fields and set on-chain weights."""
 
     def __init__(self, config=None):
         config = config or parse_config("validator")
@@ -67,17 +67,20 @@ class Validator(ChainNeuron):
             return "metagraph_sync_failed"
 
         try:
-            payload = self.api.list_equity_histories()
+            payload = self.api.list_miners()
         except Exception as exc:  # noqa: BLE001
             log.error(
-                "Failed to fetch equity histories from %s/miners/equity-histories: %s",
+                "Failed to fetch miner performance from %s/miners: %s",
                 self.api_base.rstrip("/"),
                 exc,
             )
             return "fetch_failed"
 
-        items = payload.get("items") or []
-        scores = score_equity_histories(
+        if isinstance(payload, dict):
+            items = payload.get("items") or payload.get("miners") or []
+        else:
+            items = payload or []
+        scores = score_miner_performance(
             items, now=datetime.now(timezone.utc)
         )
         plan = plan_weights_from_scores(
@@ -88,7 +91,7 @@ class Validator(ChainNeuron):
         if plan.skip_set_weights:
             log.warning(
                 "No eligible miners; skipping set_weights (safe no-weight policy). "
-                "histories=%s metagraph_n=%s",
+                "miners=%s metagraph_n=%s",
                 len(items),
                 self.metagraph.n,
             )
