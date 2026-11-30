@@ -40,7 +40,7 @@ class Miner(ChainNeuron):
     - Submits position intents to the Tensorader API over signed HTTPS.
     - Strategy is pluggable via --strategy <ClassName> or TENSORADER_STRATEGY.
     - Open, close, and cancel (unfilled orders only) are signed position commands.
-    - Polls the API for fill / exit / cancel status of tracked positions.
+    - Tracks each order by the order_id returned when the API accepts it.
     - On-chain registration is enough; the API syncs miners from the metagraph.
     """
 
@@ -65,9 +65,7 @@ class Miner(ChainNeuron):
 
         self.api = TensoraderAPIClient(self.api_base, hotkey, sign_fn)
         self.open_position_count = 0
-        # position_id -> last observed status / event sequence
         self._tracked: dict[str, dict] = {}
-        self._miner_id: str | None = None
         log.info(
             "Miner ready uid=%s hotkey=%s api=%s strategy=%s "
             "(API miner row comes from metagraph sync)",
@@ -77,55 +75,21 @@ class Miner(ChainNeuron):
             self.strategy.name,
         )
 
-    def _resolve_miner_id(self) -> str | None:
-        if self._miner_id:
-            return self._miner_id
-        try:
-            summary = self.api.get_miner_by_hotkey()
-            self._miner_id = summary.get("miner_id")
-            return self._miner_id
-        except Exception as exc:  # noqa: BLE001
-            log.debug("miner lookup failed: %s", exc)
-            return None
+    def _track_order(self, order_id: str, status: str) -> None:
+        self._tracked[order_id] = {"status": status, "sequence": 0}
 
-    def _track_position(self, position_id: str, status: str) -> None:
-        self._tracked[position_id] = {"status": status, "sequence": 0}
-
-    def _sync_open_count(self) -> None:
-        miner_id = self._resolve_miner_id()
-        if not miner_id:
-            return
-        try:
-            payload = self.api.list_miner_positions(miner_id)
-        except Exception as exc:  # noqa: BLE001
-            log.debug("list positions failed: %s", exc)
-            return
-        items = payload.get("items") or []
-        open_count = sum(1 for p in items if p.get("status") in {"ordered", "opened"})
-        self.open_position_count = open_count
-        for pos in items:
-            pid = pos.get("position_id")
-            if not pid:
-                continue
-            status = pos.get("status")
-            if status in {"closed", "cancelled", "liquidated"}:
-                self._tracked.pop(pid, None)
-                continue
-            if pid not in self._tracked:
-                self._tracked[pid] = {
-                    "status": status,
-                    "sequence": int(pos.get("sequence") or 0),
-                }
-
-    def poll_fills(self) -> None:
-        """Poll API for status transitions (fills, TP/SL, closes) on tracked positions."""
-        for position_id, state in list(self._tracked.items()):
+    def poll_orders(self) -> None:
+        """Track fills and exits for order_ids this miner received from the API."""
+        open_count = 0
+        for order_id, state in list(self._tracked.items()):
             try:
-                events = self.api.get_position_events(
-                    position_id, after_sequence=int(state.get("sequence") or 0)
+                events = self.api.get_order_events(
+                    order_id, after_sequence=int(state.get("sequence") or 0)
                 )
             except Exception as exc:  # noqa: BLE001
-                log.debug("position events poll failed id=%s: %s", position_id, exc)
+                log.debug("order poll failed id=%s: %s", order_id, exc)
+                if state.get("status") in {"ordered", "opened"}:
+                    open_count += 1
                 continue
 
             new_status = events.get("status") or state.get("status")
@@ -136,14 +100,14 @@ class Miner(ChainNeuron):
                 payload = event.get("payload") or {}
                 if etype == "position.open_filled":
                     log.info(
-                        "Order filled position_id=%s fill_price=%s quantity=%s fee=%s",
-                        position_id,
+                        "Order filled order_id=%s fill_price=%s quantity=%s fee=%s",
+                        order_id,
                         payload.get("fill_price"),
                         payload.get("quantity"),
                         payload.get("open_fee"),
                     )
                 elif etype == "position.open_cancelled":
-                    log.info("Unfilled order cancelled position_id=%s", position_id)
+                    log.info("Unfilled order cancelled order_id=%s", order_id)
                 elif etype in {
                     "position.closed",
                     "position.take_profit_triggered",
@@ -151,8 +115,8 @@ class Miner(ChainNeuron):
                     "position.liquidated",
                 }:
                     log.info(
-                        "Position exited position_id=%s event=%s reason=%s pnl=%s",
-                        position_id,
+                        "Position exited order_id=%s event=%s reason=%s pnl=%s",
+                        order_id,
                         etype,
                         payload.get("reason"),
                         payload.get("realized_pnl"),
@@ -160,21 +124,22 @@ class Miner(ChainNeuron):
 
             if new_status and new_status != state.get("status"):
                 log.info(
-                    "Position status %s -> %s position_id=%s",
+                    "Order status %s -> %s order_id=%s",
                     state.get("status"),
                     new_status,
-                    position_id,
+                    order_id,
                 )
                 state["status"] = new_status
 
             if new_status in {"closed", "cancelled", "liquidated"}:
-                # Drop terminal positions so they are not polled forever.
-                self._tracked.pop(position_id, None)
+                self._tracked.pop(order_id, None)
+            else:
+                open_count += 1
 
-        self._sync_open_count()
+        self.open_position_count = open_count
 
     def run_strategy_tick(self) -> None:
-        self.poll_fills()
+        self.poll_orders()
         context = {
             "hotkey": self.wallet.hotkey.ss58_address,
             "uid": self.uid,
@@ -189,18 +154,18 @@ class Miner(ChainNeuron):
         for intent in intents:
             try:
                 resp = self.api.submit_position(intent.to_request())
-                position_id = resp.get("position_id")
+                order_id = resp.get("order_id") or resp.get("position_id")
                 position_status = resp.get("position_status") or "ordered"
                 log.info(
-                    "Submitted position command_id=%s position_id=%s status=%s",
+                    "Submitted order command_id=%s order_id=%s status=%s",
                     resp.get("command_id"),
-                    position_id,
+                    order_id,
                     position_status,
                 )
-                if position_id:
-                    self._track_position(position_id, position_status)
+                if order_id:
+                    self._track_order(order_id, position_status)
                     if position_status == "opened":
-                        log.info("Order filled immediately position_id=%s", position_id)
+                        log.info("Order filled immediately order_id=%s", order_id)
                 if intent.action == "open":
                     self.open_position_count += 1
                     if hasattr(self.strategy, "_opened"):

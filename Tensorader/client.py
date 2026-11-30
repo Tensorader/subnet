@@ -25,20 +25,16 @@ PATH_EQUITY_HISTORIES = "/miners/equity-histories"
 PATH_HEALTHZ = "/healthz"
 
 
-def _path_position(position_id: str) -> str:
-    return f"{PATH_POSITIONS}/{position_id}"
-
-
-def _path_position_events(position_id: str) -> str:
-    return f"{PATH_POSITIONS}/{position_id}/events"
-
-
 def _path_miner_by_hotkey(hotkey: str) -> str:
     return f"{PATH_MINERS}/by-hotkey/{hotkey}"
 
 
-def _path_miner_positions(miner_id: str) -> str:
-    return f"{PATH_MINERS}/{miner_id}/positions"
+def _path_order(order_id: str) -> str:
+    return f"{PATH_POSITIONS}/{order_id}"
+
+
+def _path_order_events(order_id: str) -> str:
+    return f"{PATH_POSITIONS}/{order_id}/events"
 
 
 def new_uuid() -> str:
@@ -82,7 +78,8 @@ class TensoraderAPIClient:
     """Signed HTTPS client for Tensorader position commands and public reads.
 
     Miner rows are created by the API from the subnet metagraph — there is no
-    client-side /miners/register call.
+    client-side /miners/register call. A miner tracks an order only by the
+    ``order_id`` returned when the API accepts it.
     """
 
     def __init__(
@@ -166,28 +163,37 @@ class TensoraderAPIClient:
             self.sync_clock()
         return format_timestamp(datetime.now(timezone.utc) + self._clock_offset)
 
-    def _headers(self, method: str, path: str, body: bytes, idempotency_key: str) -> dict[str, str]:
+    def _headers(
+        self,
+        method: str,
+        path: str,
+        body: bytes,
+        idempotency_key: Optional[str],
+    ) -> dict[str, str]:
         timestamp = self._timestamp()
         nonce = new_uuid()
+        key = idempotency_key or ""
         message = build_signed_message(
             contract_version=self.contract_version,
             method=method,
             path=self._sign_path(path),
             timestamp=timestamp,
             nonce=nonce,
-            idempotency_key=idempotency_key,
+            idempotency_key=key,
             body=body,
         )
         signature = self.sign_fn(message)
-        return {
+        headers = {
             "X-Tensorader-Hotkey": self.hotkey,
             "X-Tensorader-Timestamp": timestamp,
             "X-Tensorader-Nonce": nonce,
-            "Idempotency-Key": idempotency_key,
             "X-Tensorader-Contract": self.contract_version,
             "X-Tensorader-Signature": signature,
             "Content-Type": "application/json",
         }
+        if key:
+            headers["Idempotency-Key"] = key
+        return headers
 
     def _request(
         self,
@@ -197,12 +203,18 @@ class TensoraderAPIClient:
         body: bytes = b"",
         signed: bool = False,
         idempotency_key: Optional[str] = None,
+        idempotent: bool = True,
     ) -> requests.Response:
         url = self._url(path)
         headers = {"Accept": "application/json"}
         if signed:
             headers.update(
-                self._headers(method, path, body, idempotency_key or new_uuid())
+                self._headers(
+                    method,
+                    path,
+                    body,
+                    (idempotency_key or new_uuid()) if idempotent else None,
+                )
             )
         response = self.session.request(
             method, url, data=body or None, headers=headers, timeout=self.timeout
@@ -216,7 +228,14 @@ class TensoraderAPIClient:
             logger.warning("API rejected the request timestamp; resyncing clock and retrying")
             self.sync_clock()
             headers = {"Accept": "application/json"}
-            headers.update(self._headers(method, path, body, idempotency_key or new_uuid()))
+            headers.update(
+                self._headers(
+                    method,
+                    path,
+                    body,
+                    (idempotency_key or new_uuid()) if idempotent else None,
+                )
+            )
             response = self.session.request(
                 method, url, data=body or None, headers=headers, timeout=self.timeout
             )
@@ -254,28 +273,22 @@ class TensoraderAPIClient:
         r.raise_for_status()
         return r.json()
 
-    def get_position(self, position_id: str) -> dict[str, Any]:
-        r = self._request("GET", _path_position(position_id))
+    def get_order(self, order_id: str) -> dict[str, Any]:
+        """Signed read of the caller's own order/position. ``order_id`` comes from submit."""
+        r = self._request("GET", _path_order(order_id), signed=True, idempotent=False)
         r.raise_for_status()
         return r.json()
 
-    def get_position_events(
-        self, position_id: str, *, after_sequence: int = 0
-    ) -> dict[str, Any]:
-        path = _path_position_events(position_id)
+    def get_order_events(self, order_id: str, *, after_sequence: int = 0) -> dict[str, Any]:
+        path = _path_order_events(order_id)
         if after_sequence:
             path = f"{path}?after_sequence={int(after_sequence)}"
-        r = self._request("GET", path)
+        r = self._request("GET", path, signed=True, idempotent=False)
         r.raise_for_status()
         return r.json()
 
     def get_miner_by_hotkey(self, hotkey: Optional[str] = None) -> dict[str, Any]:
         r = self._request("GET", _path_miner_by_hotkey(hotkey or self.hotkey))
-        r.raise_for_status()
-        return r.json()
-
-    def list_miner_positions(self, miner_id: str) -> dict[str, Any]:
-        r = self._request("GET", _path_miner_positions(miner_id))
         r.raise_for_status()
         return r.json()
 

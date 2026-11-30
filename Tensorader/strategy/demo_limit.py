@@ -54,7 +54,7 @@ class DemoLimitStrategy:
                 client_order_id=f"demo-{context.get('hotkey', 'miner')[:8]}",
                 action="open",
                 pair=self.pair,
-                side="long",
+                side="short",
                 size=self.size,
                 limit_price=f"{price:.8f}",
                 take_profit=f"{take_profit:.8f}",
