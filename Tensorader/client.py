@@ -7,7 +7,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from typing import Any, Callable, Optional
-from urllib.parse import urlparse
+from urllib.parse import urlencode, urlparse
 
 import requests
 
@@ -293,6 +293,19 @@ class TensoraderAPIClient:
             },
             idempotency_key=idempotency_key,
         )
+
+    def list_orders(self, *, status: Optional[list[str]] = None) -> dict[str, Any]:
+        """Signed list of the caller's own orders and positions.
+
+        Each item has ``order_id``; filled items also have ``position_id``.
+        Filter with ``status`` (e.g. ``["ordered", "opened"]``).
+        """
+        path = PATH_POSITIONS
+        if status:
+            path = f"{path}?{urlencode([('status', s) for s in status])}"
+        r = self._request("GET", path, signed=True, idempotent=False)
+        r.raise_for_status()
+        return r.json()
 
     def get_order(self, order_id: str) -> dict[str, Any]:
         """Signed read of the caller's own order. ``order_id`` comes from submit.

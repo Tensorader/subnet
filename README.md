@@ -209,7 +209,17 @@ A resting or cancelled order has `order_id` and no `position_id`. When `status` 
 
 `GET /positions/{position_id}` with the `position_id` from the filled order. The same signature headers apply. A filled position includes `entry_price`, `quantity`, `open_fee`, `take_profit`, `stop_loss`, leverage, and `status: opened`.
 
-Public history of closed and liquidated trades is `GET /miners/{miner_id}/closed-positions` (unsigned). The live book `GET /miners/{miner_id}/positions` is not part of the miner flow; miners read their own orders and positions by id.
+#### List your orders and positions
+
+`GET /positions` with the same signature headers (`Idempotency-Key` omitted) returns every order for the signing hotkey, oldest first. The server takes the hotkey from the verified signature, so you only ever see your own book. Each item has the fields above plus `order_id`. Filled items (`opened`, `closed`, `liquidated`) also have `position_id`. Narrow it with one or more `status` params, e.g. `GET /positions?status=ordered&status=opened`. The query string is not part of the signed path.
+
+```python
+# TensoraderAPIClient (Tensorader/client.py)
+client.list_orders()                              # everything
+client.list_orders(status=["ordered", "opened"])  # live only
+```
+
+Public history of closed and liquidated trades is `GET /miners/{miner_id}/closed-positions` (unsigned). The full book `GET /miners/{miner_id}/positions` is for the dashboard and admin panel only.
 
 #### Local trade book
 
