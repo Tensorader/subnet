@@ -5,7 +5,7 @@
 """Tensorader validator — Bittensor 11.
 
 Fetches miner performance from the simulation API, scores locally
-(tas-score/1.2.0), and emits weights via bt.SetWeights.
+(tas-score/1.4.0), and emits weights via bt.SetWeights.
 
 The API stores actions, status, and performance; validators own scoring.
 The API later syncs resulting on-chain incentives back into Mongo.
