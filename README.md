@@ -17,11 +17,11 @@
 
 ## Intro
 
-Tensorader is a Bittensor subnet for simulated algorithmic trading. Miners submit signed position intents to a shared simulation API; the API marks positions to live market feeds and tracks equity. Validators score each miner's live performance locally (`tas-score/1.4.0`) and set on-chain weights. The API publishes the same formula as score snapshots for the dashboard.
+Tensorader is a Bittensor subnet for simulated algorithmic trading. Miners submit signed position intents to a shared simulation API; the API marks positions to live market feeds and tracks equity. Validators score each miner's live performance locally (`tas-score/1.5.0`) and set on-chain weights. The API publishes the same formula as score snapshots for the dashboard.
 
 Positions travel over **signed HTTPS** to the Tensorader API. Neurons target **Bittensor 11** (`SyncClient` + `SetWeights`); the old Axon/Dendrite/Synapse stack is not used.
 
-The simulation contract is versioned (`0.1.0` / scoring `tas-score/1.4.0`). Public API base:
+The simulation contract is versioned (`0.1.0` / scoring `tas-score/1.5.0`). Public API base:
 
 ```text
 https://tensorader.com/api/v1
@@ -84,7 +84,7 @@ pm2 start neurons/validator.py \
     # --subtensor.network test
 ```
 
-The validator loads `API_BASE_URL` from `subnet/.env`, fetches `GET /miners`, and scores those performance rows locally (`tas-score/1.4.0`). It does not read `/miners/equity-histories`. Eligible raw scores are normalized and submitted with `set_weights`. If no miner is eligible, `set_weights` is skipped.
+The validator loads `API_BASE_URL` from `subnet/.env`, fetches `GET /miners`, and scores those performance rows locally (`tas-score/1.5.0`). It does not read `/miners/equity-histories`. Eligible raw scores are normalized and submitted with `set_weights`. If no miner is eligible, `set_weights` is skipped.
 
 
 
@@ -274,11 +274,11 @@ One machine can run multiple miners with different hotkeys (separate processes /
 
 #### Testnet
 
-Testnet can be used for connection testing (`--subtensor.network test`). Point `API_BASE_URL` in `subnet/.env` at a reachable simulation API. Strategy quality is the validator’s local score of API miner performance (`tas-score/1.4.0`).
+Testnet can be used for connection testing (`--subtensor.network test`). Point `API_BASE_URL` in `subnet/.env` at a reachable simulation API. Strategy quality is the validator’s local score of API miner performance (`tas-score/1.5.0`).
 
 ## Scoring
 
-There is no single “best” trading style. The API stores miner actions, status, and performance. Validators fetch `GET /miners`, score locally (`scoring_version = tas-score/1.4.0`), bind by `miner_uid` (fallback: hotkey), then set on-chain weights. The API syncs resulting metagraph incentives back into Mongo as each miner’s `weight`. If scoring finds **zero eligible miners**, validators **skip** `set_weights` (safe no-weight policy). Equity candles (`/miners/equity-histories`) are for charts. They are not scoring inputs.
+There is no single “best” trading style. The API stores miner actions, status, and performance. Validators fetch `GET /miners`, score locally (`scoring_version = tas-score/1.5.0`), bind by `miner_uid` (fallback: hotkey), then set on-chain weights. The API syncs resulting metagraph incentives back into Mongo as each miner’s `weight`. If scoring finds **zero eligible miners**, validators **skip** `set_weights` (safe no-weight policy). Equity candles (`/miners/equity-histories`) are for charts. They are not scoring inputs.
 
 Each miner row supplies the fields the formula reads: `initial_funds`, `equity`, `realized_pnl`, `max_risk_percent`, `drawdown_percent`, `daily_risk_percent`, `registered_at`, `opened_position_count`, `idle_since`, `closed_trade_count`, and `winning_trade_count`. The row also carries `unrealized_pnl`, `balance`, `open_position_count`, `funds_ema_1d`, `daily_pnl_percent`, and `last_accepted_command_at`. Those are not score inputs.
 
@@ -291,6 +291,7 @@ How a row is read:
 - `closed_trade_count` is every close, including a scratch. `winning_trade_count` is the closes whose realized PnL after fees, slippage, and funding is positive. Missing counts are 0.
 - `opened_position_count` is filled positions only. Missing or 0 means the book is flat. `open_position_count` includes resting orders and does not stop idle decay.
 - `idle_since` falls back to `last_position_closed_at`, then to `registered_at`. It is the last close or liquidation, or registration when the miner has never held a position.
+- `strategy_opens` is a capped list of filled-open fingerprints (`t`, `pair`, `side`, `lev`, `size`) used for copy-trading detection. Missing lists are treated as empty.
 
 Exposure still gates orders. A new order is rejected (`exposure_limit`) unless `size × leverage` is strictly more than 1% of current funds and strictly less than half of current funds. `size` is a fraction of funds in `(0, 1]`, and leverage is an integer from 1 to 10.
 
@@ -320,8 +321,11 @@ t_idle = now − t_anchor
 δ = 1                          when a position is filled
     exp(−t_idle / 1h)          when the book is flat
 
+φ_orig = originality from strategy_opens lead/lag similarity
+         (1 when no copy evidence; lower for lagged copycats)
+
 raw = 0                        when a < 1h, or E ≤ 0, or pnl ≤ −1
-      π · ω · γ · ε · φ_dd · φ_risk · δ
+      π · ω · γ · ε · φ_dd · φ_risk · δ · φ_orig
                                otherwise
 ```
 
@@ -334,6 +338,8 @@ raw = 0                        when a < 1h, or E ≤ 0, or pnl ≤ −1
 **φ_dd** uses the worse of the lifetime peak-to-equity loss and the live drawdown. It is 1 at zero, about 0.56 at 5%, 0.25 at 10%, and 0 at 20%. **φ_risk** is the same shape on today’s peak-to-current giveback, and it reaches 0 at 15%. Neither penalty is a cliff that resets at midnight.
 
 **δ** is 1 while a position is filled. A resting order does not count. There is no grace period: one hour flat leaves about 37% of the score, and three hours flat leaves about 5%. The clock starts at the last close or liquidation, or at registration when the miner has never held a position. Parking a small underwater bag still keeps δ = 1, but that bag is a loss sample in ω.
+
+**φ_orig** penalizes copy trading. Validators compare each miner’s `strategy_opens` against peers. An open matches a prior peer open when pair, side, leverage (±1), and exposure size (within 25%) agree and the lag is between 2 seconds and 15 minutes. With at least 8 opens, if a miner’s lagged match rate against another miner clears 50% and is higher than the reverse rate, that miner is the follower. Soft match rates near 50% barely move the score; rates at or above 85% with enough matches drive φ_orig toward 0. The leader is not penalized for being copied.
 
 Raw is 0 for the first hour after registration (`reason = warmup`), including at 59 minutes. At exactly one hour the product applies. Drawdown recorded during that hour still counts afterward. Raw is also 0 on ruin: equity ≤ 0, or pnl ≤ −1 (`reason = ruin`).
 

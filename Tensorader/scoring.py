@@ -1,4 +1,4 @@
-"""Validator-local scoring (tas-score/1.4.0) over API miner performance."""
+"""Validator-local scoring (tas-score/1.5.0) over API miner performance."""
 
 from __future__ import annotations
 
@@ -9,6 +9,10 @@ from decimal import Decimal
 from typing import Any, Optional
 
 from Tensorader.const import SAFE_NO_WEIGHT_POLICY, SCORING_VERSION
+from Tensorader.strategy_similarity import (
+    apply_strategy_similarity,
+    parse_strategy_opens,
+)
 
 # Score is zero until the neuron has been registered this long.
 WARMUP = timedelta(hours=1)
@@ -101,9 +105,11 @@ def compute_components(
     Percent arguments are percent points (``25`` means 25%).
 
     Raw score is the product of profit, shrunk win rate, sample size, edge
-    (return per sample), drawdown, today's risk, and idle decay. It is 0
-    during the first hour after registration and on ruin. ``funds_ema`` and
-    ``last_accepted`` are recorded and are not factors.
+    (return per sample), drawdown, today's risk, idle decay, and originality
+    (strategy-similarity). It is 0 during the first hour after registration
+    and on ruin. ``funds_ema`` and ``last_accepted`` are recorded and are not
+    factors. ``phi_originality`` defaults to 1 here; callers may multiply a
+    cross-miner plagiarism factor afterward.
     """
     initial = initial_funds
     unrealized = equity - initial - realized_pnl
@@ -160,11 +166,19 @@ def compute_components(
             idle_for = timedelta(0)
     decay = idle_decay_factor(idle_for)
 
+    phi_originality = 1.0
     if eliminated:
         raw_score = 0.0
     else:
         raw_score = (
-            phi_pnl * phi_win * phi_sample * phi_edge * phi_drawdown * phi_risk * decay
+            phi_pnl
+            * phi_win
+            * phi_sample
+            * phi_edge
+            * phi_drawdown
+            * phi_risk
+            * decay
+            * phi_originality
         )
 
     command_age = None
@@ -192,6 +206,11 @@ def compute_components(
         "phi_edge": phi_edge,
         "phi_drawdown": phi_drawdown,
         "phi_risk": phi_risk,
+        "phi_originality": phi_originality,
+        "similarity_score": 0.0,
+        "similarity_matched": 0,
+        "similar_to": None,
+        "similarity_confidence": 0.0,
         "ema_long_term": ema,
         "hours_since_command": command_age,
         "eliminated": eliminated,
@@ -201,6 +220,30 @@ def compute_components(
         "raw_score": raw_score,
         "scoring_version": SCORING_VERSION,
     }
+
+
+def apply_originality_penalties(
+    rows: list[tuple[str, float, MinerScore]],
+    opens_by_hotkey: dict[str, list],
+) -> None:
+    """Multiply each row's raw score by the cross-miner originality factor."""
+    factors = apply_strategy_similarity(opens_by_hotkey)
+    for idx, (hotkey, raw, row) in enumerate(rows):
+        meta = factors.get(hotkey) or {}
+        phi = float(meta.get("phi_originality", 1.0))
+        row.components["phi_originality"] = phi
+        row.components["similarity_score"] = float(meta.get("similarity_score", 0.0))
+        row.components["similarity_matched"] = int(meta.get("similarity_matched", 0))
+        row.components["similar_to"] = meta.get("similar_to")
+        row.components["similarity_confidence"] = float(
+            meta.get("similarity_confidence", 0.0)
+        )
+        if row.components.get("eliminated") or raw <= 0:
+            continue
+        new_raw = float(raw) * phi
+        row.components["raw_score"] = new_raw
+        row.raw_score = new_raw
+        rows[idx] = (hotkey, new_raw, row)
 
 
 def mark_coldkey_duplicates(rows: list[tuple[str, float, MinerScore]]) -> None:
@@ -248,6 +291,7 @@ def score_miner_performance(
     """Score ``GET /v1/miners`` rows. Equity candle history is ignored."""
     now = now or datetime.now(timezone.utc)
     scored: list[tuple[str, float, MinerScore]] = []
+    opens_by_hotkey: dict[str, list] = {}
     for item in items:
         hotkey = str(item.get("hotkey") or "")
         if not hotkey:
@@ -303,7 +347,9 @@ def score_miner_performance(
             components=components,
         )
         scored.append((hotkey, row.raw_score, row))
+        opens_by_hotkey[hotkey] = parse_strategy_opens(item.get("strategy_opens"))
 
+    apply_originality_penalties(scored, opens_by_hotkey)
     mark_coldkey_duplicates(scored)
     weights = allocate_weights(
         [(h, s) for h, s, row in scored if s > 0 and row.reason is None]
