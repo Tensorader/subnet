@@ -8,11 +8,11 @@
 
 ---
 
-- [Intro](#Intro)
+- [Intro](#intro)
 - [Installation](#installation)
-- [Mining](#Mining)
-- [Scoring](#Scoring)
-- [Disclaimer](#Disclaimer)
+- [Mining](#mining)
+- [Scoring](#scoring)
+- [Disclaimer](#disclaimer)
 - [License](#license)
 
 ## Intro
@@ -290,83 +290,189 @@ Testnet can be used for connection testing (`--subtensor.network test`). Point `
 
 There is no single “best” trading style. The API stores miner actions, status, and performance. Validators fetch `GET /miners`, score locally (`scoring_version = tas-score/1.5.0`), bind by `miner_uid` (fallback: hotkey), then set on-chain weights. The API syncs resulting metagraph incentives back into Mongo as each miner’s `weight`. If scoring finds **zero eligible miners**, validators **skip** `set_weights` (safe no-weight policy). Equity candles (`/miners/equity-histories`) are for charts. They are not scoring inputs.
 
-Each miner row supplies the fields the formula reads: `initial_funds`, `equity`, `realized_pnl`, `max_risk_percent`, `drawdown_percent`, `daily_risk_percent`, `registered_at`, `opened_position_count`, `idle_since`, `closed_trade_count`, and `winning_trade_count`. The row also carries `unrealized_pnl`, `balance`, `open_position_count`, `funds_ema_1d`, `daily_pnl_percent`, and `last_accepted_command_at`. Those are not score inputs.
+The raw score is the product of eight factors, each in $[0, 1]$. Any one of them near zero collapses the score.
+
+```math
+s \;=\; \pi \cdot \omega \cdot \gamma \cdot \varepsilon \cdot \varphi_{\mathrm{dd}} \cdot \varphi_{\mathrm{risk}} \cdot \delta \cdot \varphi_{\mathrm{orig}}
+```
+
+$s = 0$ during the first hour after registration, and on ruin. `Tensorader/scoring.py` computes this from `GET /miners`. The API snapshot uses the same function.
+
+### Inputs
+
+Each miner row supplies the fields the formula reads: `initial_funds`, `equity`, `realized_pnl`, `max_risk_percent`, `drawdown_percent`, `daily_risk_percent`, `registered_at`, `opened_position_count`, `idle_since`, `closed_trade_count`, `winning_trade_count`, and `strategy_opens`. The row also carries `unrealized_pnl`, `balance`, `open_position_count`, `funds_ema_1d`, `funds_ema_1h_9`, `funds_ema_1h_26`, `funds_ema_4h_9`, `funds_ema_4h_26`, `daily_pnl_percent`, and `last_accepted_command_at`. Scoring reads `funds_ema_4h_9` and `funds_ema_4h_26` and stores them with the other EMA fields on the snapshot. They are not extra multipliers in the product above. `funds_ema_1d` is the daily equity EMA kept on the miner. `funds_ema_1h_9` and `funds_ema_1h_26` are EMA 9 and EMA 26 of equity on 1-hour bars. `funds_ema_4h_9` and `funds_ema_4h_26` are the same periods on 4-hour bars, including the bar that is still forming.
+
+| Symbol | Source |
+| --- | --- |
+| $I$ | `initial_funds`, default $10{,}000$ |
+| $E$ | `equity`, else `current_equity`, else $I$ |
+| $R$ | `realized_pnl`, default $0$ |
+| $U$ | open-book PnL, $E - I - R$ |
+| $a$ | $`\mathrm{now} - \texttt{registered\_at}`$ |
+| $n_0$ | `closed_trade_count` |
+| $w_0$ | $`\min(\texttt{winning\_trade\_count},\, n_0)`$ |
 
 How a row is read:
 
-- `initial_funds` defaults to 10 000 when missing. `equity` falls back to `current_equity`, then to initial funds. `realized_pnl` defaults to 0.
-- Open-book PnL is `equity − initial_funds − realized_pnl`. The published `unrealized_pnl` is that same quantity. The formula recomputes it and does not read the field.
-- `balance` is spendable cash after margin locked in opened positions. Equity is already initial funds plus realized PnL plus open-book PnL, so balance is not scored again.
-- `max_risk_percent`, `drawdown_percent`, and `daily_risk_percent` are percent points. `25` means 25% and is divided by 100 before use.
-- `closed_trade_count` is every close, including a scratch. `winning_trade_count` is the closes whose realized PnL after fees, slippage, and funding is positive. Missing counts are 0.
-- `opened_position_count` is filled positions only. Missing or 0 means the book is flat. `open_position_count` includes resting orders and does not stop idle decay.
+- Percent fields are percent points. $25$ means $`25\%`$ and is divided by $100$ before use.
+- $U$ is recomputed from $E$, $I$, and $R$. The published `unrealized_pnl` is the same quantity and is not read.
+- `balance` is spendable cash after margin locked in opened positions. Equity already includes that PnL, so balance is not scored again.
+- $n_0$ counts every close, including a scratch. $w_0$ counts closes whose realized PnL after fees, slippage, and funding is positive. Missing counts are $0$.
+- `opened_position_count` is filled positions only. Missing or $0$ means the book is flat. `open_position_count` includes resting orders and does not stop idle decay.
 - `idle_since` falls back to `last_position_closed_at`, then to `registered_at`. It is the last close or liquidation, or registration when the miner has never held a position.
-- `strategy_opens` is a capped list of filled-open fingerprints (`t`, `pair`, `side`, `lev`, `size`) used for copy-trading detection. Missing lists are treated as empty.
+- `strategy_opens` is the newest $100$ filled-open fingerprints (`t`, `pair`, `side`, `lev`, `size`). `size` is exposure as a fraction of initial funds. A missing list is empty.
 
-Exposure still gates orders. A new order is rejected (`exposure_limit`) unless `size × leverage` is strictly more than 1% of current funds and strictly less than half of current funds. `size` is a fraction of funds in `(0, 1]`, and leverage is an integer from 1 to 10.
+Exposure still gates orders. A new order is rejected (`exposure_limit`) unless `size × leverage` is strictly more than $`1\%`$ of current funds and strictly less than half of current funds. `size` is a fraction of funds in $(0, 1]$, and leverage is an integer from $1$ to $10$.
 
-Each miner receives a non-negative **raw** score from the live account. **I** is `initial_funds` (default 10 000). **E** is `equity`. **R** is `realized_pnl`. **U = E − I − R** is the open-book PnL. **a** is `now − registered_at`.
+### Return
 
-```math
-pnl = (E − I) / I                         (0 when I = 0)
-
-n₀ = closed_trade_count
-w₀ = min(winning_trade_count, n₀)
-
-n = n₀ + 1,   w = w₀ + 1_{U > 0}         when a position is filled
-    n₀,       w₀                          when the book is flat
-
-π = max(pnl, 0) / (max(pnl, 0) + 0.25)
-ω = (w + 8) / (n + 16)
-γ = n / (n + 10)
-avg = max(pnl, 0) / max(n, 1)
-ε = avg / (avg + 0.001)
-
-d = max(max_risk_percent, drawdown_percent, 0) / 100
-r = max(daily_risk_percent, 0) / 100
-φ_dd   = max(0, 1 − d / 0.20)²
-φ_risk = max(0, 1 − r / 0.15)²
-
-t_idle = now − t_anchor
-δ = 1                          when a position is filled
-    exp(−t_idle / 1h)          when the book is flat
-
-φ_orig = originality from strategy_opens lead/lag similarity
-         (1 when no copy evidence; lower for lagged copycats)
-
-raw = 0                        when a < 1h, or E ≤ 0, or pnl ≤ −1
-      π · ω · γ · ε · φ_dd · φ_risk · δ · φ_orig
-                               otherwise
-```
-
-**pnl** is lifetime return on initial funds. A +0.10% account has π ≈ 0.004. A +30% account has π ≈ 0.545. Profit is not divided by drawdown, so a fee-sized drawdown cannot push the profit term to its ceiling.
-
-**ω** is a win rate pulled toward a coin flip by 16 imaginary trades, 8 of them wins. It is used directly: about 0.5 under the prior, and approaches 1 only as the rate reaches 100%. There is no hard zero at a 50% win rate, so a profitable low-hit-rate book can still score. **γ** is 0 with no samples, 0.5 at 10 samples, and 0.8 at 40. Every filled open position is one extra sample, a win when that book is positive and a loss otherwise, including bags smaller than 0.5% of funds.
-
-**ε** is return per sample. Many tiny wins that barely move the account keep avg near 0, so ε stays near 0. About 0.1% account return per sample yields ε = 0.5. This is the anti-churn term: high win rate without account progress does not pay.
-
-**φ_dd** uses the worse of the lifetime peak-to-equity loss and the live drawdown. It is 1 at zero, about 0.56 at 5%, 0.25 at 10%, and 0 at 20%. **φ_risk** is the same shape on today’s peak-to-current giveback, and it reaches 0 at 15%. Neither penalty is a cliff that resets at midnight.
-
-**δ** is 1 while a position is filled. A resting order does not count. There is no grace period: one hour flat leaves about 37% of the score, and three hours flat leaves about 5%. The clock starts at the last close or liquidation, or at registration when the miner has never held a position. Parking a small underwater bag still keeps δ = 1, but that bag is a loss sample in ω.
-
-**φ_orig** penalizes copy trading. Validators compare each miner’s `strategy_opens` against peers. An open matches a prior peer open when pair, side, leverage (±1), and exposure size (within 25%) agree and the lag is between 2 seconds and 15 minutes. With at least 8 opens, if a miner’s lagged match rate against another miner clears 50% and is higher than the reverse rate, that miner is the follower. Soft match rates near 50% barely move the score; rates at or above 85% with enough matches drive φ_orig toward 0. The leader is not penalized for being copied.
-
-Raw is 0 for the first hour after registration (`reason = warmup`), including at 59 minutes. At exactly one hour the product applies. Drawdown recorded during that hour still counts afterward. Raw is also 0 on ruin: equity ≤ 0, or pnl ≤ −1 (`reason = ruin`).
-
-One coldkey is paid its best hotkey only. The winner is the highest raw score, then the lexicographically smaller hotkey. The other hotkeys keep their raw score for display and receive weight 0 (`reason = coldkey`).
-
-Eligible miners are those with **raw > 0** and no reason. Weights are each eligible score divided by the sum of eligible scores:
+Lifetime return on initial funds. Profit and loss on the open book are included.
 
 ```math
-Σ = Σ sⱼ over eligible miners
-
-Σ = 0  →  no weights; set_weights is skipped
-wᵢ = sᵢ / Σ
+\mathrm{pnl}
+=
+\begin{cases}
+\dfrac{E - I}{I} & I > 0 \\[8pt]
+0 & I = 0
+\end{cases}
+\qquad
+\pi
+=
+\dfrac{\max(\mathrm{pnl},\, 0)}{\max(\mathrm{pnl},\, 0) + 0.25}
 ```
+
+$\pi$ saturates slowly. A $`+0.10\%`$ account has $\pi \approx 0.004$. A $`+25\%`$ account has $\pi = 0.5$. A $`+30\%`$ account has $\pi \approx 0.545$. Losses do not enter $\pi$; they are handled by $\varphi_{\mathrm{dd}}$, $\varphi_{\mathrm{risk}}$, and ruin.
+
+### Samples and win rate
+
+Closed trades are the sample. A filled position adds one more, counted as a win only when open-book return is positive. That includes bags smaller than $`0.5\%`$ of funds. When $I = 0$ the open-book return is treated as $0$, so the extra sample is a loss.
+
+```math
+(n,\, w)
+=
+\begin{cases}
+\bigl(n_0 + 1,\;\; w_0 + \mathbf{1}_{U > 0}\bigr) & \text{a position is filled and } I > 0 \\[6pt]
+(n_0 + 1,\;\; w_0) & \text{a position is filled and } I = 0 \\[6pt]
+(n_0,\;\; w_0) & \text{the book is flat}
+\end{cases}
+```
+
+```math
+\omega = \dfrac{w + 8}{n + 16}
+\qquad
+\gamma = \dfrac{n}{n + 10}
+\qquad
+\overline{r} = \dfrac{\max(\mathrm{pnl},\, 0)}{\max(n,\, 1)}
+\qquad
+\varepsilon = \dfrac{\overline{r}}{\overline{r} + 0.001}
+```
+
+$\omega$ is the win rate pulled toward a coin flip by $16$ imaginary trades, $8$ of them wins. It is used directly: $0.5$ under the prior, and it approaches $1$ only as the rate reaches $`100\%`$. A profitable low-hit-rate book can still score.
+
+$\gamma$ is $0$ with no samples, $0.5$ at $10$ samples, and $0.8$ at $40$.
+
+$\varepsilon$ is return per sample. Many tiny wins that barely move the account keep $\overline{r}$ near $0$, so $\varepsilon$ stays near $0$. About $`0.1\%`$ account return per sample yields $\varepsilon = 0.5$. High win rate without account progress does not pay.
+
+### Drawdown and daily risk
+
+Both penalties use the same soft curve. $d$ is the worse of the lifetime peak-to-equity loss and the live drawdown. $r$ is today’s peak-to-current giveback.
+
+```math
+d = \dfrac{\max(\texttt{max\_risk\_percent},\, \texttt{drawdown\_percent},\, 0)}{100}
+\qquad
+r = \dfrac{\max(\texttt{daily\_risk\_percent},\, 0)}{100}
+```
+
+```math
+\varphi_{\mathrm{dd}}
+=
+\max\!\left(0,\; 1 - \dfrac{d}{0.20}\right)^{\!2}
+\qquad
+\varphi_{\mathrm{risk}}
+=
+\max\!\left(0,\; 1 - \dfrac{r}{0.15}\right)^{\!2}
+```
+
+$\varphi_{\mathrm{dd}}$ is $1$ at zero drawdown, about $0.56$ at $`5\%`$, $0.25$ at $`10\%`$, and $0$ at $`20\%`$. $\varphi_{\mathrm{risk}}$ reaches $0$ at $`15\%`$ given back today. Neither penalty is a cliff that resets at midnight.
+
+### Idle decay
+
+A filled position keeps the full factor. A resting order does not. While the book is flat the score decays with a one-hour time constant and no grace period. $t_{\mathrm{idle}} = \mathrm{now} - t_{\mathrm{anchor}}$, where $t_{\mathrm{anchor}}$ is `idle_since`.
+
+```math
+\delta
+=
+\begin{cases}
+1 & \text{a position is filled} \\[8pt]
+\exp\!\left(-\dfrac{t_{\mathrm{idle}}}{1\,\mathrm{h}}\right) & \text{the book is flat}
+\end{cases}
+```
+
+One hour flat leaves about $`37\%`$ of the score ($1/e$). Three hours flat leaves about $`5\%`$. The clock starts at the last close or liquidation, or at registration when the miner has never held a position. A non-positive gap keeps $\delta = 1$. Parking a small underwater bag still keeps $\delta = 1$, and that bag is a loss sample in $\omega$.
+
+### Originality
+
+$\varphi_{\mathrm{orig}}$ penalizes lagged copy trading. It starts at $1$ and is applied after the other factors, as a multiplier on $s$.
+
+An open matches an earlier peer open when all of the following hold:
+
+- same pair and same side
+- leverage differs by at most $1$
+- exposure size agrees within $`25\%`$: $`\lvert s_a - s_b \rvert \,/\, \max(s_a, s_b) \le 0.25`$
+- the follower opened between $2$ seconds and $15$ minutes later
+
+Let $\rho$ be the share of this miner’s opens that match a prior peer, and $m$ the number of those matches. Both miners need at least $8$ opens. This miner is the follower when $\rho \ge 0.50$ and $\rho$ is at least the reverse rate. The peer with the highest $\rho$ is used; ties break toward more matches, then the lexicographically smaller hotkey. When the two rates are equal and both clear $0.50$, both miners are penalized. A leader whose own rate stays below the follower’s rate keeps $\varphi_{\mathrm{orig}} = 1$.
+
+```math
+\eta = \min\!\left(1,\; \max\!\left(0,\; \dfrac{\rho - 0.50}{0.35}\right)\right)
+\qquad
+c = \min\!\left(1,\; \dfrac{m}{12}\right)
+```
+
+```math
+\varphi_{\mathrm{orig}}
+=
+\begin{cases}
+1 & \rho \le 0.50 \;\text{ or }\; m = 0 \;\text{ or fewer than } 8 \text{ opens} \\[8pt]
+\max(0,\; 1 - \eta \, c)^{\,2} & \text{otherwise}
+\end{cases}
+```
+
+Rates just above $`50\%`$ barely move the score. A rate of $`85\%`$ or more, with at least $12$ matches, drives $\varphi_{\mathrm{orig}}$ to $0$.
+
+### Eliminations
+
+```math
+s
+=
+\begin{cases}
+0 & a < 1\,\mathrm{h} \\[4pt]
+0 & E \le 0 \;\text{ or }\; \mathrm{pnl} \le -1 \\[6pt]
+\pi \cdot \omega \cdot \gamma \cdot \varepsilon \cdot \varphi_{\mathrm{dd}} \cdot \varphi_{\mathrm{risk}} \cdot \delta \cdot \varphi_{\mathrm{orig}} & \text{otherwise}
+\end{cases}
+```
+
+The first hour after registration is `reason = warmup`, including at $59$ minutes. At exactly one hour the product applies. Drawdown recorded during that hour still counts afterward. Equity at or below zero, or a lifetime return of $`-100\%`$ or worse, is `reason = ruin`.
+
+One coldkey is paid its best hotkey only. The winner is the highest raw score, then the lexicographically smaller hotkey. The other hotkeys keep their raw score for display and receive weight $0$ (`reason = coldkey`). A missing coldkey does not merge that hotkey with anyone else.
+
+### Weights
+
+Eligible miners are those with $s > 0$ and no reason. Let $\mathcal{E}$ be that set.
+
+```math
+w_i
+=
+\dfrac{s_i}{\displaystyle\sum_{j \in \mathcal{E}} s_j}
+```
+
+When $\mathcal{E}$ is empty the sum is $0$, no weights are produced, and `set_weights` is skipped.
 
 After binding to metagraph UIDs (`miner_uid` when that slot still holds the miner hotkey, otherwise the hotkey’s index), the bound weights are divided by their sum again. Chain submission quantizes them to `u16`.
 
-These formulas are what `Tensorader/scoring.py` computes from `GET /miners`. The API snapshot uses the same function.
+### Mining stop
+
+While the API `mining_stop` config is on, new opens are rejected and open books are flattened. `GET /miners` then publishes the same performance inputs for every miner: $`+10\%`$ realized return, zero drawdown, a flat book with the idle clock at `now`, registration two hours ago, $40$ closes and $30$ wins, and an empty `strategy_opens` list. Stored balances stay on the account. Validators score that overlay, so the eight factors match and every registered miner ties. Empty fingerprints keep $\varphi_{\mathrm{orig}} = 1$, and rows marked `mining_stop` skip coldkey deduplication, so each hotkey keeps an equal weight.
 
 #### Performance
 

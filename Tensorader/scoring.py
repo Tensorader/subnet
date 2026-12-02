@@ -55,6 +55,15 @@ def _f(value: Decimal | float | str) -> float:
     return float(value)
 
 
+def _miner_ema(item: dict[str, Any], fallback: float, *keys: str) -> float:
+    """Read a funds EMA, accepting the previous ``ema_*`` field name."""
+    for key in keys:
+        value = item.get(key)
+        if value is not None and value != "":
+            return _f(value)
+    return fallback
+
+
 def _count(value: Any) -> int:
     try:
         parsed = int(value or 0)
@@ -91,7 +100,11 @@ def compute_components(
     drawdown_percent: float = 0.0,
     daily_pnl_percent: float = 0.0,
     daily_risk_percent: float = 0.0,
-    funds_ema: Optional[float] = None,
+    funds_ema_1d: Optional[float] = None,
+    funds_ema_1h_9: Optional[float] = None,
+    funds_ema_1h_26: Optional[float] = None,
+    funds_ema_4h_9: Optional[float] = None,
+    funds_ema_4h_26: Optional[float] = None,
     last_accepted: Optional[datetime],
     registered_at: datetime,
     generated_at: datetime,
@@ -107,8 +120,12 @@ def compute_components(
     Raw score is the product of profit, shrunk win rate, sample size, edge
     (return per sample), drawdown, today's risk, idle decay, and originality
     (strategy-similarity). It is 0 during the first hour after registration
-    and on ruin. ``funds_ema`` and ``last_accepted`` are recorded and are not
-    factors. ``phi_originality`` defaults to 1 here; callers may multiply a
+    and on ruin. ``funds_ema_4h_9`` and ``funds_ema_4h_26`` are EMA 9 and
+    EMA 26 of equity on the 4h bars, including the bar still forming. They
+    are score inputs recorded on the snapshot, as are ``funds_ema_1d``,
+    ``funds_ema_1h_9``, ``funds_ema_1h_26``, and ``last_accepted``.
+    ``phi_originality``
+    defaults to 1 here; callers may multiply a
     cross-miner plagiarism factor afterward.
     """
     initial = initial_funds
@@ -184,7 +201,10 @@ def compute_components(
     command_age = None
     if last_accepted is not None:
         command_age = max(0.0, (generated_at - last_accepted).total_seconds() / 3600.0)
-    ema = initial if funds_ema is None else funds_ema
+
+    def recorded_ema(value: Optional[float]) -> float:
+        return initial if value is None else value
+
     return {
         "pnl": pnl,
         "realized_return": realized_return,
@@ -211,7 +231,11 @@ def compute_components(
         "similarity_matched": 0,
         "similar_to": None,
         "similarity_confidence": 0.0,
-        "ema_long_term": ema,
+        "funds_ema_1d": recorded_ema(funds_ema_1d),
+        "funds_ema_1h_9": recorded_ema(funds_ema_1h_9),
+        "funds_ema_1h_26": recorded_ema(funds_ema_1h_26),
+        "funds_ema_4h_9": recorded_ema(funds_ema_4h_9),
+        "funds_ema_4h_26": recorded_ema(funds_ema_4h_26),
         "hours_since_command": command_age,
         "eliminated": eliminated,
         "reason": reason,
@@ -315,7 +339,11 @@ def score_miner_performance(
             drawdown_percent=_f(item.get("drawdown_percent") or "0"),
             daily_pnl_percent=_f(item.get("daily_pnl_percent") or "0"),
             daily_risk_percent=_f(item.get("daily_risk_percent") or "0"),
-            funds_ema=_f(item.get("funds_ema_1d") or initial),
+            funds_ema_1d=_miner_ema(item, initial, "funds_ema_1d"),
+            funds_ema_1h_9=_miner_ema(item, initial, "funds_ema_1h_9", "ema_1h_9"),
+            funds_ema_1h_26=_miner_ema(item, initial, "funds_ema_1h_26", "ema_1h_26"),
+            funds_ema_4h_9=_miner_ema(item, initial, "funds_ema_4h_9", "ema_4h_9"),
+            funds_ema_4h_26=_miner_ema(item, initial, "funds_ema_4h_26", "ema_4h_26"),
             last_accepted=last_accepted,
             registered_at=registered,
             generated_at=now,
