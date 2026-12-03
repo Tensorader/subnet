@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import uuid
 from decimal import Decimal, ROUND_DOWN
 
 from Tensorader.const import STOP_LOSS_DEFAULT_PCT
@@ -51,7 +52,9 @@ class DemoLimitStrategy:
         stop_loss = stop_loss_price("long", str(price), self.stop_loss_pct)
         return [
             PositionIntent(
-                client_order_id=f"demo-{context.get('hotkey', 'miner')[:8]}",
+                # The API rejects any client_order_id this account has used before,
+                # so every new open needs a fresh one (max 64 chars).
+                client_order_id=f"demo-{context.get('hotkey', 'miner')[:8]}-{uuid.uuid4().hex[:16]}",
                 action="open",
                 pair=self.pair,
                 side="long",
