@@ -26,7 +26,7 @@ for _path in (_SUBNET_ROOT, _NEURONS_ROOT):
 
 from Tensorader.chain import ChainNeuron
 from Tensorader.cli import parse_config, resolve_strategy_name
-from Tensorader.client import TensoraderAPIClient
+from Tensorader.client import TensoraderAPIClient, TensoraderAPIError
 from Tensorader.const import MINER_LOOP_SECONDS
 from Tensorader.logging_utils import log, setup_logging
 from Tensorader.managed import TERMINAL_STATUSES, ManagedOrders
@@ -197,6 +197,23 @@ class Miner(ChainNeuron):
                         self._tracked.pop(order_id, None)
                     if self.open_position_count > 0:
                         self.open_position_count -= 1
+            except TensoraderAPIError as exc:
+                if exc.retryable:
+                    log.warning(
+                        "%s %s not placed yet: %s Will try again next tick.",
+                        intent.action,
+                        intent.pair,
+                        exc.message or exc.code,
+                    )
+                else:
+                    log.error(
+                        "%s %s rejected by API [%s]: %s (request_id=%s)",
+                        intent.action,
+                        intent.pair,
+                        exc.code,
+                        exc.message,
+                        exc.request_id,
+                    )
             except Exception as exc:  # noqa: BLE001
                 log.error("Position submit failed: %s", exc)
 

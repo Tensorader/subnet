@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
@@ -21,6 +22,70 @@ SignFn = Callable[[str], str]  # message -> lowercase hex signature
 PATH_POSITIONS = "/positions"
 PATH_MINERS = "/miners"
 PATH_HEALTHZ = "/healthz"
+
+
+# Transient API errors that are safe to resend (the command was not recorded).
+RETRYABLE_CODES = frozenset({"price_stale", "metagraph_unavailable", "rate_limited"})
+# In-call retries for transient submit errors, and the longest wait between them.
+SUBMIT_RETRIES = 2
+MAX_RETRY_WAIT_SECONDS = 5.0
+
+
+class TensoraderAPIError(requests.HTTPError):
+    """API rejected a request. Carries the API's error ``code`` and ``message``.
+
+    Subclasses ``requests.HTTPError`` so existing ``except HTTPError`` still works.
+    """
+
+    def __init__(
+        self,
+        status_code: int,
+        code: str,
+        message: str,
+        *,
+        request_id: Optional[str] = None,
+        retry_after: Optional[float] = None,
+        response: Optional[requests.Response] = None,
+    ) -> None:
+        self.status_code = status_code
+        self.code = code
+        self.message = message
+        self.request_id = request_id
+        self.retry_after = retry_after
+        super().__init__(f"{code}: {message} (HTTP {status_code})", response=response)
+
+    @property
+    def retryable(self) -> bool:
+        return self.code in RETRYABLE_CODES or self.status_code in (502, 503, 504)
+
+    @classmethod
+    def from_response(cls, r: requests.Response) -> "TensoraderAPIError":
+        code, message, request_id, retry_after = "http_error", "", None, None
+        try:
+            err = (r.json() or {}).get("error") or {}
+            code = str(err.get("code") or code)
+            message = str(err.get("message") or "")
+            request_id = err.get("request_id")
+            if err.get("retry_after_seconds") is not None:
+                retry_after = float(err["retry_after_seconds"])
+        except ValueError:
+            pass
+        if retry_after is None:
+            try:
+                retry_after = float(r.headers.get("Retry-After", ""))
+            except (TypeError, ValueError):
+                retry_after = None
+        if not message:
+            # Avoid logging full server bodies (may echo request details).
+            message = (r.text or "")[:200].replace("\n", " ") or r.reason or "request failed"
+        return cls(
+            r.status_code,
+            code,
+            message,
+            request_id=request_id,
+            retry_after=retry_after,
+            response=r,
+        )
 
 
 def _path_order(order_id: str) -> str:
@@ -250,22 +315,43 @@ class TensoraderAPIClient:
         return r.json()
 
     def submit_position(
-        self, payload: dict[str, Any], idempotency_key: Optional[str] = None
+        self,
+        payload: dict[str, Any],
+        idempotency_key: Optional[str] = None,
+        *,
+        retries: int = SUBMIT_RETRIES,
     ) -> dict[str, Any]:
+        """Submit a signed position command.
+
+        Transient rejections (e.g. ``price_stale`` while the API's price feed
+        reconnects) are resent up to ``retries`` times, waiting as the API asks.
+        Raises ``TensoraderAPIError`` (an ``HTTPError``) if the API still rejects it.
+        """
         body = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
-        r = self._request(
-            "POST",
-            PATH_POSITIONS,
-            body=body,
-            signed=True,
-            idempotency_key=idempotency_key,
-        )
-        if r.status_code >= 400:
-            # Avoid logging full server bodies (may echo request details).
-            detail = (r.text or "")[:200].replace("\n", " ")
-            logger.error("submit_position failed: status=%s detail=%s", r.status_code, detail)
-        r.raise_for_status()
-        return r.json()
+        attempt = 0
+        while True:
+            r = self._request(
+                "POST",
+                PATH_POSITIONS,
+                body=body,
+                signed=True,
+                idempotency_key=idempotency_key,
+            )
+            if r.status_code < 400:
+                return r.json()
+            err = TensoraderAPIError.from_response(r)
+            if not err.retryable or attempt >= retries:
+                raise err
+            attempt += 1
+            wait = min(max(err.retry_after or 1.0, 0.5), MAX_RETRY_WAIT_SECONDS)
+            logger.info(
+                "API busy (%s); resending in %.0fs (attempt %d/%d)",
+                err.code,
+                wait,
+                attempt,
+                retries,
+            )
+            time.sleep(wait)
 
     def cancel_order(
         self,
