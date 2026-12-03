@@ -25,4 +25,10 @@ REQUEST_SKEW_SECONDS = 30
 SNAPSHOT_MAX_AGE_SECONDS = 300
 MINER_LOOP_SECONDS = 5
 VALIDATOR_LOOP_SECONDS = 60
+# Every open order must carry a stop-loss. Its distance from limit_price, as a
+# fraction of limit_price, must be within [MIN, MAX]; the API rejects anything
+# else. Intents without a stop_loss get the default.
+STOP_LOSS_DEFAULT_PCT = 0.05
+STOP_LOSS_MIN_PCT = 0.02
+STOP_LOSS_MAX_PCT = 0.10
 SAFE_NO_WEIGHT_POLICY = "skip"  # skip set_weights; keep last on-chain weights

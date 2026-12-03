@@ -133,7 +133,7 @@ Send that signature in hex, with these headers:
 | `X-Tensorader-Signature` | Hex signature of the message |
 | `Idempotency-Key` | Required on `POST /positions`. Reuse it to replay the same body safely |
 
-The only supported pair is `BTCUSDT`; any other `pair` is rejected with `invalid_position` (`pair_not_supported`). `size` is a fraction of current funds in `(0, 1]`. Leverage is an integer from 1 to 10. Position exposure, `size × leverage`, must be strictly more than 1% of current funds and strictly less than half of current funds (so `0.01` at 1× is rejected, `0.02` at 1× is accepted, `0.05` at 10× is rejected, `0.04` at 10× is accepted). `client_order_id` is unique per miner (`[A-Za-z0-9_.-]`, up to 64 characters). If the API has no fresh market price (for example while its exchange feed reconnects), the open is rejected with `price_stale` (503) and nothing is recorded, so resending the same order is safe. Transient errors (`price_stale`, `rate_limited`, `metagraph_unavailable`) carry `retryable: true`, `retry_after_seconds`, and a `Retry-After` header. The bundled client resends them automatically (up to 2 times) and the miner logs a single warning if the order still is not placed, then tries again on the next tick.
+The only supported pair is `BTCUSDT`; any other `pair` is rejected with `invalid_position` (`pair_not_supported`). `size` is a fraction of current funds in `(0, 1]`. Leverage is an integer from 1 to 10. Position exposure, `size × leverage`, must be strictly more than 1% of current funds and strictly less than half of current funds (so `0.01` at 1× is rejected, `0.02` at 1× is accepted, `0.05` at 10× is rejected, `0.04` at 10× is accepted). Every `open` must include `stop_loss`, 2% to 10% (inclusive) away from `limit_price`: below it for a long, above it for a short. An open without `stop_loss`, or with one outside that range, is rejected with `invalid_position`. The bundled `PositionIntent` sets `stop_loss` 5% away when a strategy leaves it empty, and refuses to send one outside the range. `client_order_id` is unique per miner (`[A-Za-z0-9_.-]`, up to 64 characters). If the API has no fresh market price (for example while its exchange feed reconnects), the open is rejected with `price_stale` (503) and nothing is recorded, so resending the same order is safe. Transient errors (`price_stale`, `rate_limited`, `metagraph_unavailable`) carry `retryable: true`, `retry_after_seconds`, and a `Retry-After` header. The bundled client resends them automatically (up to 2 times) and the miner logs a single warning if the order still is not placed, then tries again on the next tick.
 
 #### Submit an order
 
@@ -150,7 +150,7 @@ The only supported pair is `BTCUSDT`; any other `pair` is rejected with `invalid
   "limit_price": "90000.00000000",
   "leverage": 2,
   "take_profit": "94500.00000000",
-  "stop_loss": "88200.00000000",
+  "stop_loss": "85500.00000000",
   "created_at": "2026-11-30T12:00:00Z"
 }
 ```

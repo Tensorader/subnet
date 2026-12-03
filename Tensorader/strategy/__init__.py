@@ -10,7 +10,13 @@ import importlib
 import inspect
 import pkgutil
 
-from Tensorader.strategy.base import PositionIntent, Strategy, utc_now
+from Tensorader.strategy.base import (
+    PositionIntent,
+    Strategy,
+    check_stop_loss,
+    stop_loss_price,
+    utc_now,
+)
 from Tensorader.strategy.demo_limit import DemoLimitStrategy
 from Tensorader.strategy.idle import IdleStrategy
 from Tensorader.strategy.prices import fetch_binance_price
@@ -20,6 +26,8 @@ __all__ = [
     "IdleStrategy",
     "PositionIntent",
     "Strategy",
+    "check_stop_loss",
+    "stop_loss_price",
     "fetch_binance_price",
     "list_strategy_classes",
     "load_strategy",
