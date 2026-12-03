@@ -7,8 +7,7 @@
 Positions are submitted over signed HTTPS to the Tensorader API.
 No Axon/Dendrite/Synapse stack (removed in bittensor v11).
 
-API miner rows are created automatically from the subnet metagraph —
-this process does not call /miners/register.
+API miner rows are created automatically from the subnet metagraph.
 """
 
 from __future__ import annotations

@@ -19,14 +19,8 @@ SignFn = Callable[[str], str]  # message -> lowercase hex signature
 
 # Paths are relative to DEFAULT_API_BASE (.../api/v1).
 PATH_POSITIONS = "/positions"
-PATH_SCORES_LATEST = "/scores/latest"
 PATH_MINERS = "/miners"
-PATH_EQUITY_HISTORIES = "/miners/equity-histories"
 PATH_HEALTHZ = "/healthz"
-
-
-def _path_miner_by_hotkey(hotkey: str) -> str:
-    return f"{PATH_MINERS}/by-hotkey/{hotkey}"
 
 
 def _path_order(order_id: str) -> str:
@@ -77,9 +71,9 @@ def build_signed_message(
 class TensoraderAPIClient:
     """Signed HTTPS client for Tensorader position commands and public reads.
 
-    Miner rows are created by the API from the subnet metagraph — there is no
-    client-side /miners/register call. A miner tracks an order only by the
-    ``order_id`` returned when the API accepts it.
+    Miner rows are created by the API from the subnet metagraph. A miner tracks
+    an order by the ``order_id`` returned when the API accepts it, or by
+    ``list_orders()``.
     """
 
     def __init__(
@@ -325,21 +319,6 @@ class TensoraderAPIClient:
         if after_sequence:
             path = f"{path}?after_sequence={int(after_sequence)}"
         r = self._request("GET", path, signed=True, idempotent=False)
-        r.raise_for_status()
-        return r.json()
-
-    def get_miner_by_hotkey(self, hotkey: Optional[str] = None) -> dict[str, Any]:
-        r = self._request("GET", _path_miner_by_hotkey(hotkey or self.hotkey))
-        r.raise_for_status()
-        return r.json()
-
-    def latest_score_snapshot(self) -> dict[str, Any]:
-        r = self._request("GET", PATH_SCORES_LATEST)
-        r.raise_for_status()
-        return r.json()
-
-    def list_equity_histories(self) -> dict[str, Any]:
-        r = self._request("GET", PATH_EQUITY_HISTORIES)
         r.raise_for_status()
         return r.json()
 
