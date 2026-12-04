@@ -85,6 +85,35 @@ class Miner(ChainNeuron):
     def _track_order(self, order_id: str, status: str) -> None:
         self._tracked[order_id] = {"status": status, "sequence": 0}
 
+    def _adopt_untracked_orders(self, pair: str) -> int:
+        """Track live orders the API holds for ``pair`` that this miner lost.
+
+        A submit whose reply never arrived (timeout) may still have been
+        placed. The API then answers every new open with position_conflict,
+        so pick the existing order up instead of retrying forever.
+        """
+        try:
+            book = self.api.list_orders(status=["ordered", "opened"])
+        except Exception as exc:  # noqa: BLE001
+            log.warning("Could not list orders to resync %s: %s", pair, exc)
+            return 0
+        adopted = 0
+        for item in book.get("items") or []:
+            order_id = item.get("order_id")
+            if not order_id or order_id in self._tracked:
+                continue
+            if str(item.get("pair") or "").upper() != str(pair or "").upper():
+                continue
+            status = item.get("status") or "ordered"
+            log.info("Resynced order the API already holds order_id=%s status=%s", order_id, status)
+            self.managed.record("add", item, order_id=order_id)
+            self._track_order(order_id, status)
+            self.open_position_count += 1
+            adopted += 1
+        if adopted and hasattr(self.strategy, "_opened"):
+            self.strategy._opened = True
+        return adopted
+
     def poll_orders(self) -> None:
         """Track fills and exits for order_ids this miner received from the API."""
         open_count = 0
@@ -205,6 +234,12 @@ class Miner(ChainNeuron):
                         intent.pair,
                         exc.message or exc.code,
                     )
+                elif (
+                    exc.code == "position_conflict"
+                    and intent.action == "open"
+                    and self._adopt_untracked_orders(intent.pair)
+                ):
+                    log.info("%s %s already has a live order; tracking it", intent.action, intent.pair)
                 else:
                     log.error(
                         "%s %s rejected by API [%s]: %s (request_id=%s)",

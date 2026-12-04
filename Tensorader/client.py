@@ -325,18 +325,35 @@ class TensoraderAPIClient:
 
         Transient rejections (e.g. ``price_stale`` while the API's price feed
         reconnects) are resent up to ``retries`` times, waiting as the API asks.
+        Timeouts and dropped connections are resent too. Every attempt carries
+        the same ``Idempotency-Key``: if the API recorded a command whose reply
+        was lost, the resend returns that command instead of placing a second.
         Raises ``TensoraderAPIError`` (an ``HTTPError``) if the API still rejects it.
         """
         body = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+        key = idempotency_key or new_uuid()
         attempt = 0
         while True:
-            r = self._request(
-                "POST",
-                PATH_POSITIONS,
-                body=body,
-                signed=True,
-                idempotency_key=idempotency_key,
-            )
+            try:
+                r = self._request(
+                    "POST",
+                    PATH_POSITIONS,
+                    body=body,
+                    signed=True,
+                    idempotency_key=key,
+                )
+            except (requests.Timeout, requests.ConnectionError) as exc:
+                if attempt >= retries:
+                    raise
+                attempt += 1
+                logger.info(
+                    "API did not answer (%s); resending same command (attempt %d/%d)",
+                    type(exc).__name__,
+                    attempt,
+                    retries,
+                )
+                time.sleep(1.0)
+                continue
             if r.status_code < 400:
                 return r.json()
             err = TensoraderAPIError.from_response(r)
