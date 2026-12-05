@@ -261,13 +261,23 @@ def compute_components(
 def apply_originality_penalties(
     rows: list[tuple[str, float, MinerScore]],
     opens_by_hotkey: dict[str, list],
+    trusted: frozenset[str] | set[str] = frozenset(),
 ) -> None:
-    """Multiply each row's raw score by the cross-miner originality factor."""
+    """Multiply each row's raw score by the cross-miner originality factor.
+
+    Hotkeys in ``trusted`` (cleared by a subnet admin, flagged
+    ``copy_trading_trusted`` by the API) keep factor 1. They still count as
+    possible leaders for everyone else.
+    """
     factors = apply_strategy_similarity(opens_by_hotkey)
     for idx, (hotkey, raw, row) in enumerate(rows):
         meta = factors.get(hotkey) or {}
-        phi = float(meta.get("phi_originality", 1.0))
+        detected = float(meta.get("phi_originality", 1.0))
+        is_trusted = hotkey in trusted
+        phi = 1.0 if is_trusted else detected
         row.components["phi_originality"] = phi
+        row.components["phi_originality_detected"] = detected
+        row.components["copy_trading_trusted"] = is_trusted
         row.components["similarity_score"] = float(meta.get("similarity_score", 0.0))
         row.components["similarity_matched"] = int(meta.get("similarity_matched", 0))
         row.components["similar_to"] = meta.get("similar_to")
@@ -328,6 +338,7 @@ def score_miner_performance(
     now = now or datetime.now(timezone.utc)
     scored: list[tuple[str, float, MinerScore]] = []
     opens_by_hotkey: dict[str, list] = {}
+    trusted: set[str] = set()
     for item in items:
         hotkey = str(item.get("hotkey") or "")
         if not hotkey:
@@ -394,8 +405,11 @@ def score_miner_performance(
         )
         scored.append((hotkey, row.raw_score, row))
         opens_by_hotkey[hotkey] = parse_strategy_opens(item.get("strategy_opens"))
+        # The API flags miners an admin cleared of copy trading.
+        if item.get("copy_trading_trusted") is True:
+            trusted.add(hotkey)
 
-    apply_originality_penalties(scored, opens_by_hotkey)
+    apply_originality_penalties(scored, opens_by_hotkey, trusted)
     mark_coldkey_duplicates(scored)
     weights = allocate_weights(
         [(h, s) for h, s, row in scored if s > 0 and row.reason is None]
