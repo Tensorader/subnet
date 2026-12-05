@@ -186,6 +186,53 @@ def _fetch_rest(symbol: str, base: str, timeout: float) -> str:
     return _price_from_ticker_row(symbol, resp.json())
 
 
+# Prices pushed by the Tensorader API over /v1/ws/miner: the exact mark/book the
+# API fills and scores against. Preferred over a direct exchange quote, which
+# can come from a different venue or market (the API may run on futures).
+_server_prices: dict[str, tuple[dict, float]] = {}
+_server_lock = threading.Lock()
+_SERVER_PRICE_MAX_AGE = 5.0
+
+
+def publish_server_price(frame: dict) -> None:
+    """Record a ``{"type": "price", ...}`` frame from the API stream."""
+    pair = str(frame.get("pair") or "").upper()
+    if not pair:
+        return
+    with _server_lock:
+        _server_prices[pair] = (dict(frame), time.monotonic())
+
+
+def server_price(symbol: str, max_age: float = _SERVER_PRICE_MAX_AGE) -> str | None:
+    """The API's current price for ``symbol`` (book mid, else mark), if fresh."""
+    with _server_lock:
+        entry = _server_prices.get(symbol.upper())
+    if entry is None:
+        return None
+    frame, received = entry
+    if time.monotonic() - received > max_age or frame.get("fresh") is False:
+        return None
+    try:
+        if frame.get("bid") and frame.get("ask"):
+            return _mid_from_bid_ask(symbol, Decimal(frame["bid"]), Decimal(frame["ask"]))
+        if frame.get("mark"):
+            return _quantize(Decimal(frame["mark"]))
+    except (ArithmeticError, ValueError):
+        return None
+    return None
+
+
+def fetch_price(symbol: str = "BTCUSDT", timeout: float = 10.0) -> str:
+    """Price to trade on: the Tensorader API's own price when the miner stream
+    is connected (``TENSORADER_PRICE_SOURCE=server``, default), else Binance."""
+    source = (os.environ.get("TENSORADER_PRICE_SOURCE") or "server").strip().lower()
+    if source != "binance":
+        price = server_price(symbol)
+        if price is not None:
+            return price
+    return fetch_binance_price(symbol, timeout=timeout)
+
+
 def fetch_binance_price(symbol: str = "BTCUSDT", timeout: float = 10.0) -> str:
     """
     Latest price for ``symbol`` from the Binance.US ``@bookTicker`` websocket stream.

@@ -6,7 +6,7 @@ from decimal import Decimal, ROUND_DOWN
 
 from Tensorader.const import STOP_LOSS_DEFAULT_PCT
 from Tensorader.strategy.base import PositionIntent, stop_loss_price
-from Tensorader.strategy.prices import fetch_binance_price
+from Tensorader.strategy.prices import fetch_price
 
 logger = logging.getLogger(__name__)
 
@@ -42,7 +42,7 @@ class DemoLimitStrategy:
             return []
 
         try:
-            price = Decimal(fetch_binance_price(self.pair))
+            price = Decimal(fetch_price(self.pair))
         except Exception as exc:  # noqa: BLE001
             logger.warning("demo_limit skipped tick, no price for %s: %s", self.pair, exc)
             return []

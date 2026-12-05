@@ -13,6 +13,7 @@ The API later syncs resulting on-chain incentives back into Mongo.
 
 from __future__ import annotations
 
+import os
 import sys
 import time
 from datetime import datetime, timezone
@@ -33,6 +34,7 @@ from Tensorader.const import SAFE_NO_WEIGHT_POLICY, VALIDATOR_LOOP_SECONDS
 from Tensorader.logging_utils import log, setup_logging
 from Tensorader.scoring import plan_weights_from_scores, score_miner_performance
 from Tensorader.scoring_consumer import scatter_scores
+from Tensorader.stream import LeaderboardStream
 
 
 class Validator(ChainNeuron):
@@ -50,6 +52,11 @@ class Validator(ChainNeuron):
             return bytes(sig).hex()
 
         self.api = TensoraderAPIClient(self.api_base, hotkey, sign_fn)
+        # Miner rows pushed over /v1/ws/miners (strategy_opens included).
+        # TENSORADER_USE_WEBSOCKET=false keeps GET /v1/miners only.
+        self.leaderboard: LeaderboardStream | None = None
+        if os.environ.get("TENSORADER_USE_WEBSOCKET", "true").strip().lower() not in {"0", "false", "no", "off"}:
+            self.leaderboard = LeaderboardStream(self.api_base).start()
         log.info(
             "Validator ready uid=%s hotkey=%s api=%s netuid=%s (local scoring)",
             self.uid,
@@ -59,6 +66,11 @@ class Validator(ChainNeuron):
         )
         self.load_state()
 
+    def close(self) -> None:
+        if self.leaderboard is not None:
+            self.leaderboard.close()
+        super().close()
+
     def score_once(self) -> str:
         try:
             self.resync_metagraph()
@@ -67,7 +79,11 @@ class Validator(ChainNeuron):
             return "metagraph_sync_failed"
 
         try:
-            payload = self.api.list_miners()
+            payload = None
+            if self.leaderboard is not None:
+                payload = self.leaderboard.snapshot(max_age=15.0)
+            if payload is None:
+                payload = self.api.list_miners()
         except Exception as exc:  # noqa: BLE001
             log.error(
                 "Failed to fetch miner performance from %s/miners: %s",

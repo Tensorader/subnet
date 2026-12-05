@@ -135,6 +135,24 @@ Send that signature in hex, with these headers:
 
 The only supported pair is `BTCUSDT`; any other `pair` is rejected with `invalid_position` (`pair_not_supported`). `size` is a fraction of current funds in `(0, 1]`. Leverage is an integer from 1 to 10. Position exposure, `size × leverage`, must be strictly more than 1% of current funds and strictly less than half of current funds (so `0.01` at 1× is rejected, `0.02` at 1× is accepted, `0.05` at 10× is rejected, `0.04` at 10× is accepted). Every `open` must include `stop_loss`, 2% to 10% (inclusive) away from `limit_price`: below it for a long, above it for a short. An open without `stop_loss`, or with one outside that range, is rejected with `invalid_position`. The bundled `PositionIntent` sets `stop_loss` 5% away when a strategy leaves it empty, and refuses to send one outside the range. `client_order_id` is unique per miner (`[A-Za-z0-9_.-]`, up to 64 characters). If the API has no fresh market price (for example while its exchange feed reconnects), the open is rejected with `price_stale` (503) and nothing is recorded, so resending the same order is safe. Transient errors (`price_stale`, `rate_limited`, `metagraph_unavailable`) carry `retryable: true`, `retry_after_seconds`, and a `Retry-After` header. The bundled client resends them automatically (up to 2 times) and the miner logs a single warning if the order still is not placed, then tries again on the next tick.
 
+#### WebSocket (recommended)
+
+The bundled miner opens one signed WebSocket, `wss://tensorader.com/api/v1/ws/miner`,
+at start-up (`Tensorader/stream.py`, `MinerStream`). Over it the API pushes your
+order events (fills, TP/SL, liquidations, closes) and the price the API fills
+against, and the miner sends its signed commands. REST polling of
+`/positions/{id}/events` stops, so the miner stays far below the REST limit of
+1000 requests per hour. If the socket drops, the miner falls back to REST and
+backfills missed events after it reconnects. Commands keep the same
+Idempotency-Key whichever path delivers them, so a resend is never doubled.
+
+Strategies should price orders with `fetch_price(pair)` (from `Tensorader.strategy`):
+it returns the API's own price (book mid) while the socket is connected and a
+direct Binance.US quote otherwise. `TENSORADER_PRICE_SOURCE=binance` forces the
+exchange quote. The validator reads miner rows from
+`/v1/ws/miners?strategy_opens=1&encoding=gzip` (`LeaderboardStream`) and falls
+back to `GET /miners`. `TENSORADER_USE_WEBSOCKET=false` turns both sockets off.
+
 #### Submit an order
 
 `POST /positions` with `action` `open`. A resting limit comes back as `position_status: ordered`. A limit that crosses the market fills immediately and comes back as `opened`.

@@ -59,6 +59,19 @@ class TensoraderAPIError(requests.HTTPError):
         return self.code in RETRYABLE_CODES or self.status_code in (502, 503, 504)
 
     @classmethod
+    def from_payload(cls, status_code: int, payload: dict) -> "TensoraderAPIError":
+        """Build from a WebSocket ``command_result`` error (same body as REST)."""
+        err = (payload or {}).get("error") or {}
+        retry_after = err.get("retry_after_seconds")
+        return cls(
+            status_code,
+            str(err.get("code") or "http_error"),
+            str(err.get("message") or "request failed"),
+            request_id=err.get("request_id"),
+            retry_after=float(retry_after) if retry_after is not None else None,
+        )
+
+    @classmethod
     def from_response(cls, r: requests.Response) -> "TensoraderAPIError":
         code, message, request_id, retry_after = "http_error", "", None, None
         try:
@@ -161,6 +174,9 @@ class TensoraderAPIClient:
         # miner clock still falls inside the API's 30s window.
         self._clock_offset = timedelta(0)
         self._clock_checked = False
+        # Optional Tensorader.stream.MinerStream. While connected, position
+        # commands go over the WebSocket; REST is the fallback.
+        self.stream = None
 
     def _url(self, path: str) -> str:
         if not path.startswith("/"):
@@ -334,6 +350,41 @@ class TensoraderAPIClient:
         key = idempotency_key or new_uuid()
         attempt = 0
         while True:
+            stream = self.stream
+            if stream is not None and stream.connected:
+                try:
+                    status, data = stream.command(
+                        self._headers("POST", PATH_POSITIONS, body, key), body
+                    )
+                except (TimeoutError, ConnectionError) as exc:
+                    # Same Idempotency-Key on the resend (WebSocket or REST), so a
+                    # command the API already recorded is returned, not doubled.
+                    if attempt >= retries:
+                        raise requests.ConnectionError(f"miner stream: {exc}") from exc
+                    attempt += 1
+                    logger.info(
+                        "Stream command got no reply (%s); resending (attempt %d/%d)",
+                        exc, attempt, retries,
+                    )
+                    time.sleep(1.0)
+                    continue
+                if status < 400:
+                    return data
+                err = TensoraderAPIError.from_payload(status, data)
+                if err.code == "expired_request" and attempt < retries:
+                    self.sync_clock()
+                    attempt += 1
+                    continue
+                if not err.retryable or attempt >= retries:
+                    raise err
+                attempt += 1
+                wait = min(max(err.retry_after or 1.0, 0.5), MAX_RETRY_WAIT_SECONDS)
+                logger.info(
+                    "API busy (%s); resending in %.0fs (attempt %d/%d)",
+                    err.code, wait, attempt, retries,
+                )
+                time.sleep(wait)
+                continue
             try:
                 r = self._request(
                     "POST",

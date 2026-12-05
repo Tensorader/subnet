@@ -19,7 +19,7 @@ from Tensorader.strategy.base import (
 )
 from Tensorader.strategy.demo_limit import DemoLimitStrategy
 from Tensorader.strategy.idle import IdleStrategy
-from Tensorader.strategy.prices import fetch_binance_price
+from Tensorader.strategy.prices import fetch_binance_price, fetch_price, server_price
 
 __all__ = [
     "DemoLimitStrategy",
@@ -29,6 +29,8 @@ __all__ = [
     "check_stop_loss",
     "stop_loss_price",
     "fetch_binance_price",
+    "fetch_price",
+    "server_price",
     "list_strategy_classes",
     "load_strategy",
     "utc_now",
