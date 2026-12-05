@@ -8,7 +8,11 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Optional
 
-from Tensorader.const import SAFE_NO_WEIGHT_POLICY, SCORING_VERSION
+from Tensorader.const import (
+    MAX_DRAWDOWN_ELIMINATION_PERCENT,
+    SAFE_NO_WEIGHT_POLICY,
+    SCORING_VERSION,
+)
 from Tensorader.strategy_similarity import (
     apply_strategy_similarity,
     parse_strategy_opens,
@@ -91,6 +95,11 @@ def _parse_dt(value: Optional[str]) -> Optional[datetime]:
     return datetime.fromisoformat(value).astimezone(timezone.utc)
 
 
+def is_drawdown_eliminated(max_risk_percent: float, drawdown_percent: float = 0.0) -> bool:
+    """True when max drawdown is above MAX_DRAWDOWN_ELIMINATION_PERCENT (percent units)."""
+    return max(float(max_risk_percent or 0.0), float(drawdown_percent or 0.0)) > MAX_DRAWDOWN_ELIMINATION_PERCENT
+
+
 def compute_components(
     *,
     initial_funds: float,
@@ -170,6 +179,9 @@ def compute_components(
     if equity <= 0 or pnl <= -1:
         eliminated = True
         reason = "ruin"
+    elif is_drawdown_eliminated(max_risk_percent, drawdown_percent):
+        eliminated = True
+        reason = "max_drawdown"
     elif age < WARMUP:
         eliminated = True
         reason = "warmup"
@@ -358,6 +370,12 @@ def score_miner_performance(
         components["opened_position_count"] = int(item.get("opened_position_count") or 0)
         components["coldkey"] = str(item.get("coldkey") or "")
         components["mining_stop"] = bool(item.get("mining_stop"))
+        # The API flags eliminated miners too. Trust the flag even if this
+        # row's drawdown fields were reset (it is permanent on the API side).
+        if item.get("eliminated") is True and not components["eliminated"]:
+            components["eliminated"] = True
+            components["reason"] = str(item.get("eliminated_reason") or "max_drawdown")
+            components["raw_score"] = 0.0
 
         uid = item.get("miner_uid")
         try:

@@ -17,11 +17,11 @@
 
 ## Intro
 
-Tensorader is a Bittensor subnet for simulated algorithmic trading. Miners submit signed position intents to a shared simulation API; the API marks positions to live market feeds and tracks equity. Validators score each miner's live performance locally (`tas-score/1.5.0`) and set on-chain weights. The API publishes the same formula as score snapshots for the dashboard.
+Tensorader is a Bittensor subnet for simulated algorithmic trading. Miners submit signed position intents to a shared simulation API; the API marks positions to live market feeds and tracks equity. Validators score each miner's live performance locally (`tas-score/1.6.0`) and set on-chain weights. The API publishes the same formula as score snapshots for the dashboard.
 
 Positions travel over **signed HTTPS** to the Tensorader API. Neurons target **Bittensor 11** (`SyncClient` + `SetWeights`); the old Axon/Dendrite/Synapse stack is not used.
 
-The simulation contract is versioned (`0.1.0` / scoring `tas-score/1.5.0`). Public API base:
+The simulation contract is versioned (`0.1.0` / scoring `tas-score/1.6.0`). Public API base:
 
 ```text
 https://tensorader.com/api/v1
@@ -84,7 +84,7 @@ pm2 start neurons/validator.py \
     # --subtensor.network test
 ```
 
-The validator loads `API_BASE_URL` from `subnet/.env`, fetches `GET /miners`, and scores those performance rows locally (`tas-score/1.5.0`). Eligible raw scores are normalized and submitted with `set_weights`. If no miner is eligible, `set_weights` is skipped.
+The validator loads `API_BASE_URL` from `subnet/.env`, fetches `GET /miners`, and scores those performance rows locally (`tas-score/1.6.0`). Eligible raw scores are normalized and submitted with `set_weights`. If no miner is eligible, `set_weights` is skipped.
 
 
 
@@ -139,19 +139,20 @@ The only supported pair is `BTCUSDT`; any other `pair` is rejected with `invalid
 
 The bundled miner opens one signed WebSocket, `wss://tensorader.com/api/v1/ws/miner`,
 at start-up (`Tensorader/stream.py`, `MinerStream`). Over it the API pushes your
-order events (fills, TP/SL, liquidations, closes) and the price the API fills
-against, and the miner sends its signed commands. REST polling of
+order events (fills, TP/SL, liquidations, closes), and the miner sends its
+signed commands. The API does not send prices to miners. REST polling of
 `/positions/{id}/events` stops, so the miner stays far below the REST limit of
 1000 requests per hour. If the socket drops, the miner falls back to REST and
 backfills missed events after it reconnects. Commands keep the same
 Idempotency-Key whichever path delivers them, so a resend is never doubled.
 
 Strategies should price orders with `fetch_price(pair)` (from `Tensorader.strategy`):
-it returns the API's own price (book mid) while the socket is connected and a
-direct Binance.US quote otherwise. `TENSORADER_PRICE_SOURCE=binance` forces the
-exchange quote. The validator reads miner rows from
-`/v1/ws/miners?strategy_opens=1&encoding=gzip` (`LeaderboardStream`) and falls
-back to `GET /miners`. `TENSORADER_USE_WEBSOCKET=false` turns both sockets off.
+it returns a Binance.US quote (book mid) from the miner's own market-data stream.
+The validator reads miner rows from
+`/v1/ws/miners?strategy_opens=1&encoding=gzip` (`LeaderboardStream`, which
+authenticates with the validator hotkey in its first frame) and falls back to a
+signed `GET /miners`. Only hotkeys with a validator permit receive
+`strategy_opens`. `TENSORADER_USE_WEBSOCKET=false` turns both sockets off.
 
 #### Submit an order
 
@@ -237,7 +238,7 @@ client.list_orders()                              # everything
 client.list_orders(status=["ordered", "opened"])  # live only
 ```
 
-Public history of closed and liquidated trades is `GET /miners/{miner_id}/closed-positions` (unsigned). The live book is the signed `GET /positions` list above.
+History of closed and liquidated trades is `GET /miners/{miner_id}/closed-positions`, signed with your own hotkey (another miner's id answers `404`). The live book is the signed `GET /positions` list above. Miners can only read their own orders, positions and history; the public leaderboard (`GET /miners`) carries summary stats only, without `strategy_opens`.
 
 #### Local trade book
 
@@ -302,11 +303,11 @@ One machine can run multiple miners with different hotkeys (separate processes /
 
 #### Testnet
 
-Testnet can be used for connection testing (`--subtensor.network test`). Point `API_BASE_URL` in `subnet/.env` at a reachable simulation API. Strategy quality is the validator’s local score of API miner performance (`tas-score/1.5.0`).
+Testnet can be used for connection testing (`--subtensor.network test`). Point `API_BASE_URL` in `subnet/.env` at a reachable simulation API. Strategy quality is the validator’s local score of API miner performance (`tas-score/1.6.0`).
 
 ## Scoring
 
-There is no single “best” trading style. The API stores miner actions, status, and performance. Validators fetch `GET /miners`, score locally (`scoring_version = tas-score/1.5.0`), bind by `miner_uid` (fallback: hotkey), then set on-chain weights. The API syncs resulting metagraph incentives back into Mongo as each miner’s `weight`. If scoring finds **zero eligible miners**, validators **skip** `set_weights` (safe no-weight policy). Equity candles (`GET /miners/{id}/candles`) are for the dashboard chart. They are not scoring inputs.
+There is no single “best” trading style. The API stores miner actions, status, and performance. Validators fetch `GET /miners`, score locally (`scoring_version = tas-score/1.6.0`), bind by `miner_uid` (fallback: hotkey), then set on-chain weights. The API syncs resulting metagraph incentives back into Mongo as each miner’s `weight`. If scoring finds **zero eligible miners**, validators **skip** `set_weights` (safe no-weight policy). Equity candles (`GET /miners/{id}/candles`) are for the dashboard chart. They are not scoring inputs.
 
 The raw score is the product of eight factors, each in $[0, 1]$. Any one of them near zero collapses the score.
 
@@ -465,12 +466,15 @@ s
 =
 \begin{cases}
 0 & a < 1\,\mathrm{h} \\[4pt]
-0 & E \le 0 \;\text{ or }\; \mathrm{pnl} \le -1 \\[6pt]
+0 & E \le 0 \;\text{ or }\; \mathrm{pnl} \le -1 \\[4pt]
+0 & d > 10\% \\[6pt]
 \pi \cdot \omega \cdot \gamma \cdot \varepsilon \cdot \varphi_{\mathrm{dd}} \cdot \varphi_{\mathrm{risk}} \cdot \delta \cdot \varphi_{\mathrm{orig}} & \text{otherwise}
 \end{cases}
 ```
 
 The first hour after registration is `reason = warmup`, including at $59$ minutes. At exactly one hour the product applies. Drawdown recorded during that hour still counts afterward. Equity at or below zero, or a lifetime return of $`-100\%`$ or worse, is `reason = ruin`.
+
+**Max drawdown above $`10\%`$ eliminates the miner** (`reason = max_drawdown`). $d$ is the worse of the lifetime peak-to-trough loss (`max_risk_percent`) and the live drawdown; exactly $`10\%`$ still scores. `max_risk_percent` never decreases, so elimination is permanent for that registration. The API flags such rows `eliminated: true` (`eliminated_reason: "max_drawdown"`), the dashboard shows them as **Eliminated**, and validators give them weight $0$, also when only the flag is set. An eliminated miner can no longer connect to `/v1/ws/miner`: the API answers `miner_eliminated` and closes with 4403 (an open socket is closed as soon as the miner crosses the line), and the bundled `MinerStream` stops reconnecting.
 
 One coldkey is paid its best hotkey only. The winner is the highest raw score, then the lexicographically smaller hotkey. The other hotkeys keep their raw score for display and receive weight $0$ (`reason = coldkey`). A missing coldkey does not merge that hotkey with anyone else.
 

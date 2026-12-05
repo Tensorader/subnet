@@ -52,11 +52,12 @@ class Validator(ChainNeuron):
             return bytes(sig).hex()
 
         self.api = TensoraderAPIClient(self.api_base, hotkey, sign_fn)
-        # Miner rows pushed over /v1/ws/miners (strategy_opens included).
+        # Miner rows pushed over /v1/ws/miners (strategy_opens included; the
+        # socket authenticates with this validator's hotkey).
         # TENSORADER_USE_WEBSOCKET=false keeps GET /v1/miners only.
         self.leaderboard: LeaderboardStream | None = None
         if os.environ.get("TENSORADER_USE_WEBSOCKET", "true").strip().lower() not in {"0", "false", "no", "off"}:
-            self.leaderboard = LeaderboardStream(self.api_base).start()
+            self.leaderboard = LeaderboardStream(self.api).start()
         log.info(
             "Validator ready uid=%s hotkey=%s api=%s netuid=%s (local scoring)",
             self.uid,

@@ -1,11 +1,12 @@
 """WebSocket clients for the Tensorader API.
 
 * :class:`MinerStream` — ``/v1/ws/miner``. One authenticated connection per
-  miner: the API pushes this miner's order/position events and the price the
-  API fills against, and accepts signed position commands. Replaces polling
+  miner: the API pushes this miner's own order/position events (never prices
+  or other miners' data) and accepts signed position commands. Replaces polling
   ``GET /v1/positions/{id}/events`` (which counts against the REST rate limit).
-* :class:`LeaderboardStream` — ``/v1/ws/miners?strategy_opens=1``. Public miner
-  performance rows for validators, kept current in memory.
+* :class:`LeaderboardStream` — ``/v1/ws/miners?strategy_opens=1``. Miner
+  performance rows with ``strategy_opens`` for validators, kept current in
+  memory. The first frame authenticates the validator hotkey.
 
 Both run in a daemon thread and reconnect with backoff. Callers fall back to
 REST while a stream is down.
@@ -43,6 +44,37 @@ def ws_url(api_base: str, path: str) -> str:
 
 class StreamClosed(ConnectionError):
     pass
+
+
+def auth_frame(client, path: str) -> str:  # noqa: ANN001
+    """Signed first frame for an authenticated socket (``GET <path>``, empty body).
+
+    ``client`` is a :class:`Tensorader.client.TensoraderAPIClient`; its signer
+    and clock offset are reused, so WebSocket and REST calls sign identically.
+    """
+    from Tensorader.client import build_signed_message, new_uuid
+
+    timestamp = client._timestamp()  # noqa: SLF001 — shared clock offset
+    nonce = new_uuid()
+    message = build_signed_message(
+        contract_version=client.contract_version,
+        method="GET",
+        path=client._sign_path(path),  # noqa: SLF001
+        timestamp=timestamp,
+        nonce=nonce,
+        idempotency_key="",
+        body=b"",
+    )
+    return json.dumps(
+        {
+            "type": "auth",
+            "contract": client.contract_version,
+            "hotkey": client.hotkey,
+            "timestamp": timestamp,
+            "nonce": nonce,
+            "signature": client.sign_fn(message),
+        }
+    )
 
 
 class _Base:
@@ -137,35 +169,12 @@ class MinerStream(_Base):
         self._resync = threading.Event()
         self.miner_id: Optional[str] = None
         self.initial_orders: list[dict] = []
+        self.eliminated = False
 
     # ------------------------------------------------------------ connection
 
     def _on_open(self, ws) -> bool:  # noqa: ANN001
-        from Tensorader.client import build_signed_message, new_uuid
-
-        timestamp = self.client._timestamp()  # noqa: SLF001 — shared clock offset
-        nonce = new_uuid()
-        message = build_signed_message(
-            contract_version=self.client.contract_version,
-            method="GET",
-            path=self.client._sign_path("/ws/miner"),  # noqa: SLF001
-            timestamp=timestamp,
-            nonce=nonce,
-            idempotency_key="",
-            body=b"",
-        )
-        ws.send(
-            json.dumps(
-                {
-                    "type": "auth",
-                    "contract": self.client.contract_version,
-                    "hotkey": self.client.hotkey,
-                    "timestamp": timestamp,
-                    "nonce": nonce,
-                    "signature": self.client.sign_fn(message),
-                }
-            )
-        )
+        ws.send(auth_frame(self.client, "/ws/miner"))
         hello = json.loads(ws.recv(timeout=15))
         if hello.get("type") != "hello":
             error = (hello.get("error") or {}) if isinstance(hello, dict) else {}
@@ -173,12 +182,22 @@ class MinerStream(_Base):
             logger.error("Tensorader miner stream %s", self.last_error)
             if error.get("code") == "expired_request":
                 self.client.sync_clock()
+            if error.get("code") == "miner_eliminated":
+                self._eliminated()
             return False
         self.miner_id = hello.get("miner_id")
         logger.info("Tensorader miner stream connected %s miner_id=%s", self.url, self.miner_id)
         self._resync.set()
         self._connected.set()
         return True
+
+    def _eliminated(self) -> None:
+        """The API refuses eliminated miners (max drawdown above 10%): stop
+        reconnecting. Weight stays 0 for this registration."""
+        self.eliminated = True
+        self.last_error = "miner eliminated: max drawdown above 10%"
+        logger.error("Tensorader miner stream closed: %s; not reconnecting", self.last_error)
+        self._stop.set()
 
     def _on_close(self) -> None:
         with self._pending_lock:
@@ -199,10 +218,8 @@ class MinerStream(_Base):
         if kind == "event" and isinstance(frame.get("event"), dict):
             self.events.put(frame["event"])
             return
-        if kind == "price":
-            from Tensorader.strategy.prices import publish_server_price
-
-            publish_server_price(frame)
+        if kind == "error" and (frame.get("error") or {}).get("code") == "miner_eliminated":
+            self._eliminated()
             return
         req_id = frame.get("id")
         if req_id is not None:
@@ -281,26 +298,41 @@ class MinerStream(_Base):
 
 
 class LeaderboardStream(_Base):
-    """Public ``/v1/ws/miners?strategy_opens=1`` rows for validators.
+    """``/v1/ws/miners?strategy_opens=1`` rows for validators.
 
+    The first frame is a signed ``auth`` from the validator hotkey; the API
+    sends ``strategy_opens`` only to hotkeys with a validator permit.
     Frames with ``full=false`` carry ``strategy_opens`` only for miners whose
     fingerprint changed; the previous value is kept for the rest.
     """
 
     name = "tensorader-leaderboard-stream"
 
-    def __init__(self, api_base: str) -> None:
+    def __init__(self, client) -> None:  # noqa: ANN001
         # gzip frames: compressed once on the server for every subscriber.
-        super().__init__(ws_url(api_base, "/ws/miners?strategy_opens=1&encoding=gzip"))
+        super().__init__(ws_url(client.base_url, "/ws/miners?strategy_opens=1&encoding=gzip"))
+        self.client = client
         self._lock = threading.Lock()
         self._rows: list[dict] = []
         self._opens: dict[str, list] = {}
         self._updated_at = 0.0
         self._have_full = False
 
+    def _on_open(self, ws) -> bool:  # noqa: ANN001
+        ws.send(auth_frame(self.client, "/ws/miners"))
+        self._connected.set()
+        return True
+
     def _on_close(self) -> None:
         with self._lock:
             self._have_full = False
+
+    def _handle_error(self, frame: dict) -> None:
+        error = frame.get("error") or {}
+        self.last_error = f"auth rejected: {error.get('code')}: {error.get('message')}"
+        logger.error("Tensorader leaderboard stream %s", self.last_error)
+        if error.get("code") == "expired_request":
+            self.client.sync_clock()
 
     def _on_message(self, raw: str | bytes) -> None:
         try:
@@ -308,6 +340,9 @@ class LeaderboardStream(_Base):
                 raw = gzip.decompress(raw)
             frame = json.loads(raw)
         except (ValueError, OSError, EOFError):
+            return
+        if isinstance(frame, dict) and frame.get("type") == "error":
+            self._handle_error(frame)
             return
         if not isinstance(frame, dict) or frame.get("type") != "miners":
             return

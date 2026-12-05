@@ -12,7 +12,7 @@ _SUBNET_ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(_SUBNET_ROOT / ".env")
 
 CONTRACT_VERSION = "0.1.0"
-SCORING_VERSION = "tas-score/1.5.0"
+SCORING_VERSION = "tas-score/1.6.0"
 _FALLBACK_API_BASE = "https://tensorader.com/api/v1"
 API_BASE_URL = (
     os.environ.get("API_BASE_URL")
@@ -31,4 +31,7 @@ VALIDATOR_LOOP_SECONDS = 60
 STOP_LOSS_DEFAULT_PCT = 0.05
 STOP_LOSS_MIN_PCT = 0.02
 STOP_LOSS_MAX_PCT = 0.10
+# Max drawdown (all-time peak-to-trough equity, percent) above which a miner is
+# eliminated: raw score 0 and weight 0. Same rule as the API.
+MAX_DRAWDOWN_ELIMINATION_PERCENT = 10.0
 SAFE_NO_WEIGHT_POLICY = "skip"  # skip set_weights; keep last on-chain weights
