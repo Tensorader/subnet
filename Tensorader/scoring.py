@@ -14,6 +14,7 @@ from Tensorader.const import (
     MAX_DRAWDOWN_ELIMINATION_PERCENT,
     SAFE_NO_WEIGHT_POLICY,
     SCORING_VERSION,
+    WEIGHTED_TOP_MINERS,
 )
 from Tensorader.strategy_similarity import (
     apply_strategy_similarity,
@@ -328,9 +329,13 @@ def mark_coldkey_duplicates(rows: list[tuple[str, float, MinerScore]]) -> None:
             row.components["reason"] = "coldkey"
 
 
-def allocate_weights(raw_scores: list[tuple[str, float]]) -> dict[str, float]:
-    """Weight each eligible miner by its share of the positive raw-score sum."""
-    eligible = [(h, s) for h, s in raw_scores if s > 0]
+def allocate_weights(
+    raw_scores: list[tuple[str, float]], *, top_n: int = WEIGHTED_TOP_MINERS
+) -> dict[str, float]:
+    """Weight the top ``top_n`` miners (raw score desc, then hotkey) by their
+    share of the top-N raw-score sum. Everyone else, and any s <= 0, gets 0."""
+    eligible = sorted(((h, s) for h, s in raw_scores if s > 0), key=lambda x: (-x[1], x[0]))
+    eligible = eligible[: max(top_n, 0)]
     total = sum(s for _, s in eligible)
     if total <= 0:
         return {}

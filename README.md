@@ -17,11 +17,11 @@
 
 ## Intro
 
-Tensorader is a Bittensor subnet for simulated algorithmic trading. Miners submit signed position intents to a shared simulation API; the API marks positions to live market feeds and tracks equity. Validators score each miner's live performance locally (`tas-score/1.6.0`) and set on-chain weights. The API publishes the same formula as score snapshots for the dashboard.
+Tensorader is a Bittensor subnet for simulated algorithmic trading. Miners submit signed position intents to a shared simulation API; the API marks positions to live market feeds and tracks equity. Validators score each miner's live performance locally (`tas-score/1.7.0`) and set on-chain weights. The API publishes the same formula as score snapshots for the dashboard.
 
 Positions travel over **signed HTTPS** to the Tensorader API. Neurons target **Bittensor 11** (`SyncClient` + `SetWeights`); the old Axon/Dendrite/Synapse stack is not used.
 
-The simulation contract is versioned (`0.1.0` / scoring `tas-score/1.6.0`). Public API base:
+The simulation contract is versioned (`0.1.0` / scoring `tas-score/1.7.0`). Public API base:
 
 ```text
 https://tensorader.com/api/v1
@@ -84,7 +84,7 @@ pm2 start neurons/validator.py \
     # --subtensor.network test
 ```
 
-The validator loads `API_BASE_URL` from `subnet/.env`, fetches `GET /miners`, and scores those performance rows locally (`tas-score/1.6.0`). Eligible raw scores are normalized and submitted with `set_weights`. If no miner is eligible, `set_weights` is skipped.
+The validator loads `API_BASE_URL` from `subnet/.env`, fetches `GET /miners`, and scores those performance rows locally (`tas-score/1.7.0`). The top 21 eligible raw scores are normalized and submitted with `set_weights`; every other UID gets 0. If no miner is eligible, `set_weights` is skipped.
 
 
 
@@ -304,11 +304,11 @@ One machine can run multiple miners with different hotkeys (separate processes /
 
 #### Testnet
 
-Testnet can be used for connection testing (`--subtensor.network test`). Point `API_BASE_URL` in `subnet/.env` at a reachable simulation API. Strategy quality is the validator’s local score of API miner performance (`tas-score/1.6.0`).
+Testnet can be used for connection testing (`--subtensor.network test`). Point `API_BASE_URL` in `subnet/.env` at a reachable simulation API. Strategy quality is the validator’s local score of API miner performance (`tas-score/1.7.0`).
 
 ## Scoring
 
-There is no single “best” trading style. The API stores miner actions, status, and performance. Validators fetch `GET /miners`, score locally (`scoring_version = tas-score/1.6.0`), bind by `miner_uid` (fallback: hotkey), then set on-chain weights. The API syncs resulting metagraph incentives back into Mongo as each miner’s `weight`. If scoring finds **zero eligible miners**, validators **skip** `set_weights` (safe no-weight policy). Equity candles (`GET /miners/{id}/candles`) are for the dashboard chart. They are not scoring inputs.
+There is no single “best” trading style. The API stores miner actions, status, and performance. Validators fetch `GET /miners`, score locally (`scoring_version = tas-score/1.7.0`), bind by `miner_uid` (fallback: hotkey), then set on-chain weights. The API syncs resulting metagraph incentives back into Mongo as each miner’s `weight`. If scoring finds **zero eligible miners**, validators **skip** `set_weights` (safe no-weight policy). Equity candles (`GET /miners/{id}/candles`) are for the dashboard chart. They are not scoring inputs.
 
 The raw score is the product of eight factors, each in $[0, 1]$. Any one of them near zero collapses the score.
 
@@ -481,7 +481,7 @@ One coldkey is paid its best hotkey only. The winner is the highest raw score, t
 
 ### Weights
 
-Eligible miners are those with $s > 0$ and no reason. Let $\mathcal{E}$ be that set.
+Eligible miners are those with $s > 0$ and no reason. Let $\mathcal{E}$ be the top $21$ of them by raw score (ties: the lexicographically smaller hotkey). Every miner outside $\mathcal{E}$ gets weight $0$.
 
 ```math
 w_i

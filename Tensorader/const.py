@@ -12,7 +12,7 @@ _SUBNET_ROOT = Path(__file__).resolve().parent.parent
 load_dotenv(_SUBNET_ROOT / ".env")
 
 CONTRACT_VERSION = "0.1.0"
-SCORING_VERSION = "tas-score/1.6.0"
+SCORING_VERSION = "tas-score/1.7.0"
 _FALLBACK_API_BASE = "https://tensorader.com/api/v1"
 API_BASE_URL = (
     os.environ.get("API_BASE_URL")
@@ -34,6 +34,8 @@ STOP_LOSS_MAX_PCT = 0.10
 # Max drawdown (all-time peak-to-trough equity, percent) above which a miner is
 # eliminated: raw score 0 and weight 0. Same rule as the API.
 MAX_DRAWDOWN_ELIMINATION_PERCENT = 10.0
+# Only the top N eligible miners by raw score get weight; every other UID gets 0.
+WEIGHTED_TOP_MINERS = 21
 SAFE_NO_WEIGHT_POLICY = "skip"  # skip set_weights; keep last on-chain weights
 # While the API reports mining_stop (admin reset, before start), validators set
 # weight 1 on this UID and 0 on every other: 100% of miner emission is burned.
