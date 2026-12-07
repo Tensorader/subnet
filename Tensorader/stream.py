@@ -14,13 +14,13 @@ REST while a stream is down.
 
 from __future__ import annotations
 
-import gzip
 import json
 import logging
 import queue
 import threading
 import time
 import uuid
+import zlib
 from typing import Any, Optional
 from urllib.parse import urlparse, urlunparse
 
@@ -40,6 +40,19 @@ def ws_url(api_base: str, path: str) -> str:
     scheme = {"https": "wss", "http": "ws"}.get(parsed.scheme, parsed.scheme)
     path_part, _, query = path.partition("?")
     return urlunparse((scheme, parsed.netloc, parsed.path + path_part, "", query, ""))
+
+
+# Decompressed size cap for one leaderboard frame (gzip-bomb guard).
+MAX_FRAME_BYTES = 256 * 1024 * 1024
+
+
+def _gunzip_bounded(raw: bytes, limit: int = MAX_FRAME_BYTES) -> Optional[bytes]:
+    """Gunzip ``raw``; None when the output would exceed ``limit`` bytes."""
+    inflater = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    out = inflater.decompress(raw, limit)
+    if inflater.unconsumed_tail:
+        return None
+    return out
 
 
 class StreamClosed(ConnectionError):
@@ -337,9 +350,12 @@ class LeaderboardStream(_Base):
     def _on_message(self, raw: str | bytes) -> None:
         try:
             if isinstance(raw, (bytes, bytearray)):
-                raw = gzip.decompress(raw)
+                raw = _gunzip_bounded(bytes(raw))
+                if raw is None:
+                    logger.warning("Tensorader leaderboard frame dropped: over %s bytes decompressed", MAX_FRAME_BYTES)
+                    return
             frame = json.loads(raw)
-        except (ValueError, OSError, EOFError):
+        except (ValueError, OSError, EOFError, zlib.error):
             return
         if isinstance(frame, dict) and frame.get("type") == "error":
             self._handle_error(frame)

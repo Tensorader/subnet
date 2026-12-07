@@ -164,6 +164,12 @@ if __name__ == "__main__":
     with Validator() as validator:
         interval = VALIDATOR_LOOP_SECONDS
         while True:
-            result = validator.score_once()
+            try:
+                result = validator.score_once()
+            except Exception:  # noqa: BLE001
+                # Bad API data or a chain hiccup must not stop the validator:
+                # log it and try again next tick (last on-chain weights stay).
+                log.exception("Validator tick failed")
+                result = "tick_failed"
             log.info("Validator tick result=%s", result)
             time.sleep(interval)

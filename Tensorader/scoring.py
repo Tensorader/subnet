@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import math
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -56,8 +57,14 @@ class WeightPlan:
     reason: str
 
 
+logger = logging.getLogger(__name__)
+
+
 def _f(value: Decimal | float | str) -> float:
-    return float(value)
+    parsed = float(value)
+    if not math.isfinite(parsed):
+        raise ValueError(f"non-finite number: {value!r}")
+    return parsed
 
 
 def _miner_ema(item: dict[str, Any], fallback: float, *keys: str) -> float:
@@ -341,74 +348,79 @@ def score_miner_performance(
     opens_by_hotkey: dict[str, list] = {}
     trusted: set[str] = set()
     for item in items:
-        hotkey = str(item.get("hotkey") or "")
-        if not hotkey:
-            continue
-        initial = _f(item.get("initial_funds") or "10000")
-        equity = _f(item.get("equity") or item.get("current_equity") or initial)
-        realized = _f(item.get("realized_pnl") or "0")
-        registered = _parse_dt(item.get("registered_at")) or now
-        last_accepted = _parse_dt(item.get("last_accepted_command_at"))
-        position_open = int(item.get("opened_position_count") or 0) > 0
-        idle_since = _parse_dt(item.get("idle_since")) or _parse_dt(
-            item.get("last_position_closed_at")
-        )
-        if idle_since is None:
-            idle_since = registered
-        components = compute_components(
-            initial_funds=initial,
-            equity=equity,
-            realized_pnl=realized,
-            max_risk_percent=_f(item.get("max_risk_percent") or "0"),
-            drawdown_percent=_f(item.get("drawdown_percent") or "0"),
-            daily_pnl_percent=_f(item.get("daily_pnl_percent") or "0"),
-            daily_risk_percent=_f(item.get("daily_risk_percent") or "0"),
-            funds_ema_1d=_miner_ema(item, initial, "funds_ema_1d"),
-            funds_ema_1h_9=_miner_ema(item, initial, "funds_ema_1h_9", "ema_1h_9"),
-            funds_ema_1h_26=_miner_ema(item, initial, "funds_ema_1h_26", "ema_1h_26"),
-            funds_ema_4h_9=_miner_ema(item, initial, "funds_ema_4h_9", "ema_4h_9"),
-            funds_ema_4h_26=_miner_ema(item, initial, "funds_ema_4h_26", "ema_4h_26"),
-            last_accepted=last_accepted,
-            registered_at=registered,
-            generated_at=now,
-            position_open=position_open,
-            idle_since=idle_since,
-            closed_trade_count=_count(item.get("closed_trade_count")),
-            winning_trade_count=_count(item.get("winning_trade_count")),
-        )
-        components["registered_at"] = registered.isoformat()
-        components["running_seconds"] = int(item.get("running_seconds") or 0)
-        components["open_position_count"] = int(item.get("open_position_count") or 0)
-        components["opened_position_count"] = int(item.get("opened_position_count") or 0)
-        components["coldkey"] = str(item.get("coldkey") or "")
-        components["mining_stop"] = bool(item.get("mining_stop"))
-        # The API flags eliminated miners too. Trust the flag even if this
-        # row's drawdown fields were reset (it is permanent on the API side).
-        if item.get("eliminated") is True and not components["eliminated"]:
-            components["eliminated"] = True
-            components["reason"] = str(item.get("eliminated_reason") or "max_drawdown")
-            components["raw_score"] = 0.0
-
-        uid = item.get("miner_uid")
         try:
-            miner_uid = int(uid) if uid is not None else None
-        except (TypeError, ValueError):
-            miner_uid = None
-        eligible = components["raw_score"] > 0 and not components["eliminated"]
-        row = MinerScore(
-            hotkey=hotkey,
-            miner_uid=miner_uid,
-            raw_score=float(components["raw_score"]),
-            weight=0.0,
-            eligible=eligible,
-            reason=components.get("reason"),
-            components=components,
-        )
-        scored.append((hotkey, row.raw_score, row))
-        opens_by_hotkey[hotkey] = parse_strategy_opens(item.get("strategy_opens"))
-        # The API flags miners an admin cleared of copy trading.
-        if item.get("copy_trading_trusted") is True:
-            trusted.add(hotkey)
+            hotkey = str(item.get("hotkey") or "")
+            if not hotkey:
+                continue
+            initial = _f(item.get("initial_funds") or "10000")
+            equity = _f(item.get("equity") or item.get("current_equity") or initial)
+            realized = _f(item.get("realized_pnl") or "0")
+            registered = _parse_dt(item.get("registered_at")) or now
+            last_accepted = _parse_dt(item.get("last_accepted_command_at"))
+            position_open = int(item.get("opened_position_count") or 0) > 0
+            idle_since = _parse_dt(item.get("idle_since")) or _parse_dt(
+                item.get("last_position_closed_at")
+            )
+            if idle_since is None:
+                idle_since = registered
+            components = compute_components(
+                initial_funds=initial,
+                equity=equity,
+                realized_pnl=realized,
+                max_risk_percent=_f(item.get("max_risk_percent") or "0"),
+                drawdown_percent=_f(item.get("drawdown_percent") or "0"),
+                daily_pnl_percent=_f(item.get("daily_pnl_percent") or "0"),
+                daily_risk_percent=_f(item.get("daily_risk_percent") or "0"),
+                funds_ema_1d=_miner_ema(item, initial, "funds_ema_1d"),
+                funds_ema_1h_9=_miner_ema(item, initial, "funds_ema_1h_9", "ema_1h_9"),
+                funds_ema_1h_26=_miner_ema(item, initial, "funds_ema_1h_26", "ema_1h_26"),
+                funds_ema_4h_9=_miner_ema(item, initial, "funds_ema_4h_9", "ema_4h_9"),
+                funds_ema_4h_26=_miner_ema(item, initial, "funds_ema_4h_26", "ema_4h_26"),
+                last_accepted=last_accepted,
+                registered_at=registered,
+                generated_at=now,
+                position_open=position_open,
+                idle_since=idle_since,
+                closed_trade_count=_count(item.get("closed_trade_count")),
+                winning_trade_count=_count(item.get("winning_trade_count")),
+            )
+            components["registered_at"] = registered.isoformat()
+            components["running_seconds"] = int(item.get("running_seconds") or 0)
+            components["open_position_count"] = int(item.get("open_position_count") or 0)
+            components["opened_position_count"] = int(item.get("opened_position_count") or 0)
+            components["coldkey"] = str(item.get("coldkey") or "")
+            components["mining_stop"] = bool(item.get("mining_stop"))
+            # The API flags eliminated miners too. Trust the flag even if this
+            # row's drawdown fields were reset (it is permanent on the API side).
+            if item.get("eliminated") is True and not components["eliminated"]:
+                components["eliminated"] = True
+                components["reason"] = str(item.get("eliminated_reason") or "max_drawdown")
+                components["raw_score"] = 0.0
+
+            uid = item.get("miner_uid")
+            try:
+                miner_uid = int(uid) if uid is not None else None
+            except (TypeError, ValueError):
+                miner_uid = None
+            eligible = components["raw_score"] > 0 and not components["eliminated"]
+            row = MinerScore(
+                hotkey=hotkey,
+                miner_uid=miner_uid,
+                raw_score=float(components["raw_score"]),
+                weight=0.0,
+                eligible=eligible,
+                reason=components.get("reason"),
+                components=components,
+            )
+            scored.append((hotkey, row.raw_score, row))
+            opens_by_hotkey[hotkey] = parse_strategy_opens(item.get("strategy_opens"))
+            # The API flags miners an admin cleared of copy trading.
+            if item.get("copy_trading_trusted") is True:
+                trusted.add(hotkey)
+        except (TypeError, ValueError, ArithmeticError, AttributeError) as exc:
+            # One malformed row must not take down the validator: skip it.
+            logger.warning("skipping malformed miner row hotkey=%r: %s", item.get("hotkey") if isinstance(item, dict) else None, exc)
+            continue
 
     apply_originality_penalties(scored, opens_by_hotkey, trusted)
     mark_coldkey_duplicates(scored)
@@ -452,7 +464,9 @@ def plan_weights_from_scores(
             continue
         uid = None
         if row.miner_uid is not None and 0 <= row.miner_uid < len(hotkeys):
-            if hotkeys[row.miner_uid] == row.hotkey or row.hotkey not in index:
+            # Trust the API's uid only when the chain agrees on who holds it:
+            # a re-registered uid must not inherit the previous miner's score.
+            if hotkeys[row.miner_uid] == row.hotkey:
                 uid = row.miner_uid
         if uid is None and row.hotkey in index:
             uid = index[row.hotkey]

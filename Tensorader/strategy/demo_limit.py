@@ -13,7 +13,7 @@ logger = logging.getLogger(__name__)
 
 class DemoLimitStrategy:
     """
-    Demo strategy: opens one BTC long at the current Binance mid price.
+    Demo strategy: opens one BTC long at the current Hyperliquid book mid.
 
     Leverage 2x, take-profit +5%, stop-loss -5% (allowed range 2%–10%). Opens only once when the miner
     has no open positions.

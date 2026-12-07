@@ -101,7 +101,7 @@ The validator loads `API_BASE_URL` from `subnet/.env`, fetches `GET /miners`, an
 
 ## Mining
 
-After on-chain registration, the API discovers miners automatically by syncing the subnet metagraph (hotkey, coldkey, uid). Miner rows come from that sync. Each miner runs a pluggable strategy that emits zero or more signed position commands. The simulation API fills limits against live market feeds (for example Binance), marks open positions, and tracks equity.
+After on-chain registration, the API discovers miners automatically by syncing the subnet metagraph (hotkey, coldkey, uid). Miner rows come from that sync. Each miner runs a pluggable strategy that emits zero or more signed position commands. The simulation API fills limits against the live Hyperliquid BTC perp (mark and best bid/ask over its websocket), marks open positions, and tracks equity.
 
 The bundled miner (`neurons/miner.py`) signs every request with the wallet hotkey. A custom client posts to the same routes. Base URL:
 
@@ -147,7 +147,8 @@ backfills missed events after it reconnects. Commands keep the same
 Idempotency-Key whichever path delivers them, so a resend is never doubled.
 
 Strategies should price orders with `fetch_price(pair)` (from `Tensorader.strategy`):
-it returns a Binance.US quote (book mid) from the miner's own market-data stream.
+it returns the Hyperliquid perp book mid (`BTCUSDT` → coin `BTC`) from the miner's own
+`bbo` websocket stream, the same venue the API prices fills on.
 The validator reads miner rows from
 `/v1/ws/miners?strategy_opens=1&encoding=gzip` (`LeaderboardStream`, which
 authenticates with the validator hotkey in its first frame) and falls back to a
@@ -294,7 +295,7 @@ python neurons/miner.py \
 | Class               | Module                   | Behavior                                             |
 | ------------------- | ------------------------ | ---------------------------------------------------- |
 | `IdleStrategy`      | `strategy/idle.py`       | Safe default — never opens positions                 |
-| `DemoLimitStrategy` | `strategy/demo_limit.py` | BTC long at Binance mid, 2x leverage, TP +5%, SL −2% |
+| `DemoLimitStrategy` | `strategy/demo_limit.py` | BTC long at Hyperliquid mid, 2x leverage, TP +5%, SL −2% |
 
 
 Add a new strategy by creating `Tensorader/strategy/<name>.py` with a `*Strategy` class that implements `next_intents(context)`. It is discovered automatically; pass the class name to `--strategy`. An unknown name logs an error and exits.
