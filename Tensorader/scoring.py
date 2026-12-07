@@ -9,6 +9,7 @@ from decimal import Decimal
 from typing import Any, Optional
 
 from Tensorader.const import (
+    BURN_UID,
     MAX_DRAWDOWN_ELIMINATION_PERCENT,
     SAFE_NO_WEIGHT_POLICY,
     SCORING_VERSION,
@@ -421,6 +422,20 @@ def score_miner_performance(
         out.append(row)
     out.sort(key=lambda r: (-r.raw_score, r.hotkey))
     return out
+
+
+def mining_stopped(items: list[dict[str, Any]], health: Optional[dict[str, Any]] = None) -> bool:
+    """True when the API says mining is stopped (``/healthz`` or any miner row)."""
+    if isinstance(health, dict) and health.get("mining_stop") is True:
+        return True
+    return any(isinstance(item, dict) and item.get("mining_stop") is True for item in items)
+
+
+def plan_burn_weights(n: int, *, burn_uid: int = BURN_UID) -> WeightPlan:
+    """Weight 1 on ``burn_uid`` and 0 on every other UID (mining_stop)."""
+    if not 0 <= burn_uid < n:
+        return WeightPlan(uids=[], weights=[], skip_set_weights=True, reason="burn_uid_missing")
+    return WeightPlan(uids=[burn_uid], weights=[1.0], skip_set_weights=False, reason="mining_stop_burn")
 
 
 def plan_weights_from_scores(

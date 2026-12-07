@@ -35,3 +35,6 @@ STOP_LOSS_MAX_PCT = 0.10
 # eliminated: raw score 0 and weight 0. Same rule as the API.
 MAX_DRAWDOWN_ELIMINATION_PERCENT = 10.0
 SAFE_NO_WEIGHT_POLICY = "skip"  # skip set_weights; keep last on-chain weights
+# While the API reports mining_stop (admin reset, before start), validators set
+# weight 1 on this UID and 0 on every other: 100% of miner emission is burned.
+BURN_UID = 0

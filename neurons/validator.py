@@ -7,6 +7,10 @@
 Fetches miner performance from the simulation API, scores locally
 (tas-score/1.5.0), and emits weights via bt.SetWeights.
 
+While the API reports ``mining_stop`` (a superadmin reset, until start) the
+validator sets weight 1 on UID 0 and 0 on every other UID: miner emission is
+burned.
+
 The API stores actions, status, and performance; validators own scoring.
 The API later syncs resulting on-chain incentives back into Mongo.
 """
@@ -32,7 +36,12 @@ from Tensorader.cli import parse_config
 from Tensorader.client import TensoraderAPIClient
 from Tensorader.const import SAFE_NO_WEIGHT_POLICY, VALIDATOR_LOOP_SECONDS
 from Tensorader.logging_utils import log, setup_logging
-from Tensorader.scoring import plan_weights_from_scores, score_miner_performance
+from Tensorader.scoring import (
+    mining_stopped,
+    plan_burn_weights,
+    plan_weights_from_scores,
+    score_miner_performance,
+)
 from Tensorader.scoring_consumer import scatter_scores
 from Tensorader.stream import LeaderboardStream
 
@@ -97,6 +106,16 @@ class Validator(ChainNeuron):
             items = payload.get("items") or payload.get("miners") or []
         else:
             items = payload or []
+
+        health = None
+        try:
+            health = self.api.health()
+        except Exception as exc:  # noqa: BLE001
+            # Rows also carry mining_stop; health only covers an empty table.
+            log.warning("health check failed; reading mining_stop from miner rows: %s", exc)
+        if mining_stopped(items, health):
+            return self._burn()
+
         scores = score_miner_performance(
             items, now=datetime.now(timezone.utc)
         )
@@ -121,6 +140,19 @@ class Validator(ChainNeuron):
             len(plan.uids),
             plan.uids,
         )
+        outcome = self.set_weights_from_scores()
+        if outcome in ("weights_set", "weights_rate_limited"):
+            self.save_state()
+        return outcome
+
+    def _burn(self) -> str:
+        """mining_stop: weight 1 on BURN_UID, 0 on every other UID."""
+        plan = plan_burn_weights(int(self.metagraph.n))
+        if plan.skip_set_weights:
+            log.warning("mining_stop: burn UID is not in the metagraph; skipping set_weights")
+            return plan.reason
+        self.scores = scatter_scores(int(self.metagraph.n), plan.uids, plan.weights)
+        log.info("mining_stop: burning emission, weight 1 on uid=%s", plan.uids[0])
         outcome = self.set_weights_from_scores()
         if outcome in ("weights_set", "weights_rate_limited"):
             self.save_state()
