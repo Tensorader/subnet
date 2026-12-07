@@ -27,7 +27,7 @@ class DemoLimitStrategy:
         leverage: int = 2,
         take_profit_pct: float = 0.05,
         stop_loss_pct: float = STOP_LOSS_DEFAULT_PCT,
-        pair: str = "BTCUSDT",
+        pair: str = "BTCUSDC",
     ):
         self.size = size
         self.leverage = leverage

@@ -1,7 +1,7 @@
 """Miner-side market data: Hyperliquid perp best bid/ask over the websocket.
 
 The Tensorader API prices every miner's orders from the Hyperliquid perp
-(engine pair ``BTCUSDT`` = Hyperliquid coin ``BTC``) and does not publish
+(engine pair ``BTCUSDC`` = Hyperliquid coin ``BTC``) and does not publish
 prices to miners. Strategies read the same venue here.
 """
 
@@ -46,7 +46,7 @@ def _float_env(name: str, default: float) -> float:
 
 
 def coin_for_symbol(symbol: str) -> str:
-    """Hyperliquid perp coin for an engine pair: ``BTCUSDT`` -> ``BTC``."""
+    """Hyperliquid perp coin for an engine pair: ``BTCUSDC`` -> ``BTC``."""
     upper = symbol.strip().upper()
     for suffix in _QUOTE_SUFFIXES:
         if upper.endswith(suffix) and len(upper) > len(suffix):
@@ -198,7 +198,7 @@ def _fetch_rest(coin: str, timeout: float) -> str:
     return _quantize(Decimal(str(mid)))
 
 
-def fetch_price(symbol: str = "BTCUSDT", timeout: float = 10.0) -> str:
+def fetch_price(symbol: str = "BTCUSDC", timeout: float = 10.0) -> str:
     """Price to trade on, from the miner's own market data (Hyperliquid perp).
 
     The Tensorader API does not publish prices to miners.
@@ -206,11 +206,11 @@ def fetch_price(symbol: str = "BTCUSDT", timeout: float = 10.0) -> str:
     return fetch_hyperliquid_price(symbol, timeout=timeout)
 
 
-def fetch_hyperliquid_price(symbol: str = "BTCUSDT", timeout: float = 10.0) -> str:
+def fetch_hyperliquid_price(symbol: str = "BTCUSDC", timeout: float = 10.0) -> str:
     """
     Latest book mid for ``symbol`` from the Hyperliquid ``bbo`` websocket.
 
-    ``symbol`` is the engine pair (``BTCUSDT``) or the coin (``BTC``). The first
+    ``symbol`` is the engine pair (``BTCUSDC``) or the coin (``BTC``). The first
     call starts a background stream for the coin and waits up to ``timeout``
     for the first quote; later calls return the cached quote with no network
     request. Returns an 8-decimal string.
