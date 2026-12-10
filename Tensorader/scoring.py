@@ -34,7 +34,7 @@ WIN_PRIOR_TRADES = 16.0
 SAMPLE_PRIOR = 10.0
 # ε = avg / (avg + EDGE_HALF). avg is pnl / n. 0.1% return per sample → 0.5.
 EDGE_HALF = 0.001
-# Performance = 7-day window (main) + all-time EMA (smaller). Weights sum to 1.
+# Performance = 15-day window (main) + all-time EMA (smaller). Weights sum to 1.
 WINDOW_WEIGHT = 0.7
 EMA_WEIGHT = 0.3
 # φ_dd hits 0 at a 20% peak-to-equity drawdown. φ_risk hits 0 at 15% today.
@@ -178,8 +178,8 @@ def compute_components(
     Performance is measured on two horizons, each the product of profit,
     shrunk win rate, sample size, and edge (return per sample):
 
-    * 7-day window (weight 0.7): equity now against ``equity_7d_ago``, with
-      the closes of the last 7 days.
+    * 15-day window (weight 0.7): equity now against ``equity_7d_ago``, with
+      the closes of the last 15 days.
     * all-time EMA (weight 0.3): ``funds_ema_1d`` against initial funds, with
       every close.
 
@@ -288,7 +288,7 @@ def compute_components(
         "performance": performance,
         "performance_7d": window["performance"],
         "performance_all_time": all_time["performance"],
-        # Factors of the 7-day window; *_all_time are the EMA horizon's.
+        # Factors of the 15-day window; *_all_time are the EMA horizon's.
         "closed_samples": window["samples"],
         "winning_samples": window["wins"],
         "win_rate": window["phi_win"],

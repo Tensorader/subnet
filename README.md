@@ -310,10 +310,10 @@ Testnet can be used for connection testing (`--subtensor.network test`). Point `
 
 There is no single “best” trading style. The API stores miner actions, status, and performance. Validators fetch `GET /miners`, score locally (`scoring_version = tas-score/1.8.0`), bind by `miner_uid` (fallback: hotkey), then set on-chain weights. The API syncs resulting metagraph incentives back into Mongo as each miner’s `weight`. If scoring finds **zero eligible miners**, validators **skip** `set_weights` (safe no-weight policy). Equity candles (`GET /miners/{id}/candles`) are for the dashboard chart. They are not scoring inputs.
 
-Performance $P$ is measured on two horizons: the last $7$ days, which counts most, and an all-time EMA, which counts less. The raw score is $P$ times four penalty factors, each in $[0, 1]$. Any one of them near zero collapses the score.
+Performance $P$ is measured on two horizons: the last $15$ days, which counts most, and an all-time EMA, which counts less. The raw score is $P$ times four penalty factors, each in $[0, 1]$. Any one of them near zero collapses the score.
 
 ```math
-P \;=\; 0.7\, P_{7\mathrm{d}} + 0.3\, P_{\mathrm{ema}}
+P \;=\; 0.7\, P_{15\mathrm{d}} + 0.3\, P_{\mathrm{ema}}
 \qquad
 P_h \;=\; \pi_h \cdot \omega_h \cdot \gamma_h \cdot \varepsilon_h
 ```
@@ -332,7 +332,7 @@ Each miner row supplies the fields the formula reads: `initial_funds`, `equity`,
 | --- | --- |
 | $I$ | `initial_funds`, default $10{,}000$ |
 | $E$ | `equity`, else `current_equity`, else $I$ |
-| $E_{7\mathrm{d}}$ | `equity_7d_ago`: equity when the 7-day window began, or $I$ for a newer book |
+| $E_{15\mathrm{d}}$ | `equity_7d_ago`: equity when the 15-day window began, or $I$ for a newer book |
 | $M$ | `funds_ema_1d`, default $I$ |
 | $R$ | `realized_pnl`, default $0$ |
 | $U$ | open-book PnL, $E - I - R$ |
@@ -345,7 +345,7 @@ How a row is read:
 - Percent fields are percent points. $25$ means $`25\%`$ and is divided by $100$ before use.
 - $U$ is recomputed from $E$, $I$, and $R$. The published `unrealized_pnl` is the same quantity and is not read.
 - `balance` is spendable cash after margin locked in opened positions. Equity already includes that PnL, so balance is not scored again.
-- `equity_7d_ago` is checkpointed every 4 hours, so the window is between $7$ days and $7$ days $4$ hours long. `closed_trade_count_7d` and `winning_trade_count_7d` count the closes of the last $7$ days. A row without the 7-day fields (an older API) uses $I$ and the lifetime counts.
+- `equity_7d_ago` is checkpointed every 4 hours, so the window is between $15$ days and $15$ days $4$ hours long. `closed_trade_count_7d` and `winning_trade_count_7d` count the closes of the last $15$ days. A row without these fields (an older API) uses $I$ and the lifetime counts.
 - $n_0$ counts every close, including a scratch. $w_0$ counts closes whose realized PnL after fees, slippage, and funding is positive. Missing counts are $0$.
 - `opened_position_count` is filled positions only. Missing or $0$ means the book is flat. `open_position_count` includes resting orders and does not stop idle decay.
 - `idle_since` falls back to `last_position_closed_at`, then to `registered_at`. It is the last close or liquidation, or registration when the miner has never held a position.
@@ -358,7 +358,7 @@ Exposure still gates orders. A new order is rejected (`exposure_limit`) unless `
 Each horizon has its own return. Profit and loss on the open book are included. The lifetime $\mathrm{pnl}$ is used only for ruin.
 
 ```math
-r_{7\mathrm{d}} = \dfrac{E - E_{7\mathrm{d}}}{E_{7\mathrm{d}}}
+r_{15\mathrm{d}} = \dfrac{E - E_{15\mathrm{d}}}{E_{15\mathrm{d}}}
 \qquad
 r_{\mathrm{ema}} = \dfrac{M - I}{I}
 ```
@@ -376,11 +376,11 @@ r_{\mathrm{ema}} = \dfrac{M - I}{I}
 \dfrac{\max(r_h,\, 0)}{\max(r_h,\, 0) + 0.25}
 ```
 
-$\pi$ saturates slowly. A $`+0.10\%`$ return has $\pi \approx 0.004$. A $`+25\%`$ return has $\pi = 0.5$. A $`+30\%`$ return has $\pi \approx 0.545$. A losing week sets $P_{7\mathrm{d}} = 0$, which leaves at most the $0.3\, P_{\mathrm{ema}}$ part. Losses do not enter $\pi$; they are handled by $\varphi_{\mathrm{dd}}$, $\varphi_{\mathrm{risk}}$, and ruin.
+$\pi$ saturates slowly. A $`+0.10\%`$ return has $\pi \approx 0.004$. A $`+25\%`$ return has $\pi = 0.5$. A $`+30\%`$ return has $\pi \approx 0.545$. A losing 15-day window sets $P_{15\mathrm{d}} = 0$, which leaves at most the $0.3\, P_{\mathrm{ema}}$ part. Losses do not enter $\pi$; they are handled by $\varphi_{\mathrm{dd}}$, $\varphi_{\mathrm{risk}}$, and ruin.
 
 ### Samples and win rate
 
-Closed trades are the sample: the closes of the last $7$ days for $P_{7\mathrm{d}}$, every close for $P_{\mathrm{ema}}$. $n_0$ and $w_0$ below are that horizon's counts. A filled position adds one more, counted as a win only when open-book return is positive. That includes bags smaller than $`0.5\%`$ of funds. When $I = 0$ the open-book return is treated as $0$, so the extra sample is a loss.
+Closed trades are the sample: the closes of the last $15$ days for $P_{15\mathrm{d}}$, every close for $P_{\mathrm{ema}}$. $n_0$ and $w_0$ below are that horizon's counts. A filled position adds one more, counted as a win only when open-book return is positive. That includes bags smaller than $`0.5\%`$ of funds. When $I = 0$ the open-book return is treated as $0$, so the extra sample is a loss.
 
 ```math
 (n,\, w)
