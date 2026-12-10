@@ -443,10 +443,11 @@ class TensoraderAPIClient:
         )
 
     def list_orders(self, *, status: Optional[list[str]] = None) -> dict[str, Any]:
-        """Signed list of the caller's own orders and positions.
+        """Signed list of the caller's resting, cancelled, and open orders.
 
-        Each item has ``order_id``; filled items also have ``position_id``.
-        Filter with ``status`` (e.g. ``["ordered", "opened"]``).
+        Closed and liquidated trades are not included. Each item has
+        ``order_id``; filled items also have ``position_id``. Filter with
+        ``status`` (e.g. ``["ordered", "opened"]``).
         """
         path = PATH_POSITIONS
         if status:
@@ -472,6 +473,30 @@ class TensoraderAPIClient:
         path = _path_order_events(order_id)
         if after_sequence:
             path = f"{path}?after_sequence={int(after_sequence)}"
+        r = self._request("GET", path, signed=True, idempotent=False)
+        r.raise_for_status()
+        return r.json()
+
+    def closed_positions(
+        self,
+        miner_id: str,
+        *,
+        limit: Optional[int] = None,
+        before: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Signed closed and liquidated trades for this miner's own ``miner_id``.
+
+        Newest first. Follow ``next_before`` while ``has_more`` is true.
+        Another miner's id is refused.
+        """
+        path = f"{PATH_MINERS}/{miner_id}/closed-positions"
+        query = []
+        if limit is not None:
+            query.append(("limit", str(int(limit))))
+        if before:
+            query.append(("before", before))
+        if query:
+            path = f"{path}?{urlencode(query)}"
         r = self._request("GET", path, signed=True, idempotent=False)
         r.raise_for_status()
         return r.json()
