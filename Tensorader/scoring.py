@@ -1,4 +1,4 @@
-"""Validator-local scoring (tas-score/1.5.0) over API miner performance."""
+"""Validator-local scoring (tas-score/1.8.0) over API miner performance."""
 
 from __future__ import annotations
 
@@ -32,6 +32,9 @@ WIN_PRIOR_TRADES = 16.0
 SAMPLE_PRIOR = 10.0
 # ε = avg / (avg + EDGE_HALF). avg is pnl / n. 0.1% return per sample → 0.5.
 EDGE_HALF = 0.001
+# Performance = 7-day window (main) + all-time EMA (smaller). Weights sum to 1.
+WINDOW_WEIGHT = 0.7
+EMA_WEIGHT = 0.3
 # φ_dd hits 0 at a 20% peak-to-equity drawdown. φ_risk hits 0 at 15% today.
 DRAWDOWN_CAP = 0.20
 DAILY_RISK_CAP = 0.15
@@ -66,6 +69,10 @@ def _f(value: Decimal | float | str) -> float:
     if not math.isfinite(parsed):
         raise ValueError(f"non-finite number: {value!r}")
     return parsed
+
+
+def _opt_f(value: Any) -> Optional[float]:
+    return None if value is None or value == "" else _f(value)
 
 
 def _miner_ema(item: dict[str, Any], fallback: float, *keys: str) -> float:
@@ -109,6 +116,34 @@ def is_drawdown_eliminated(max_risk_percent: float, drawdown_percent: float = 0.
     return max(float(max_risk_percent or 0.0), float(drawdown_percent or 0.0)) > MAX_DRAWDOWN_ELIMINATION_PERCENT
 
 
+def _horizon(ret: float, closed: int, wins: int, position_open: bool, open_win: bool) -> dict[str, float]:
+    """Performance over one horizon: profit × win rate × sample size × edge."""
+    samples = closed
+    sample_wins = min(wins, closed)
+    # Every filled position is one sample. Tiny underwater bags still count.
+    if position_open:
+        samples += 1
+        sample_wins += int(open_win)
+    gain = max(ret, 0.0)
+    # Soft consistency: shrunk win rate in (0, 1]. No hard zero at 50%.
+    phi_win = (sample_wins + WIN_PRIOR_WINS) / (samples + WIN_PRIOR_TRADES)
+    phi_sample = samples / (samples + SAMPLE_PRIOR)
+    phi_pnl = gain / (gain + PNL_HALF)
+    # Anti-churn: many trades with little account progress score near 0.
+    avg_return = gain / max(samples, 1)
+    phi_edge = avg_return / (avg_return + EDGE_HALF)
+    return {
+        "samples": samples,
+        "wins": sample_wins,
+        "avg_return": avg_return,
+        "phi_pnl": phi_pnl,
+        "phi_win": phi_win,
+        "phi_sample": phi_sample,
+        "phi_edge": phi_edge,
+        "performance": phi_pnl * phi_win * phi_sample * phi_edge,
+    }
+
+
 def compute_components(
     *,
     initial_funds: float,
@@ -130,21 +165,28 @@ def compute_components(
     idle_since: Optional[datetime] = None,
     closed_trade_count: int = 0,
     winning_trade_count: int = 0,
+    equity_7d_ago: Optional[float] = None,
+    closed_trade_count_7d: Optional[int] = None,
+    winning_trade_count_7d: Optional[int] = None,
 ) -> dict[str, Any]:
     """Score one miner from account performance, not from an equity-bar series.
 
     Percent arguments are percent points (``25`` means 25%).
 
-    Raw score is the product of profit, shrunk win rate, sample size, edge
-    (return per sample), drawdown, today's risk, idle decay, and originality
-    (strategy-similarity). It is 0 during the first hour after registration
-    and on ruin. ``funds_ema_4h_9`` and ``funds_ema_4h_26`` are EMA 9 and
-    EMA 26 of equity on the 4h bars, including the bar still forming. They
-    are score inputs recorded on the snapshot, as are ``funds_ema_1d``,
-    ``funds_ema_1h_9``, ``funds_ema_1h_26``, and ``last_accepted``.
-    ``phi_originality``
-    defaults to 1 here; callers may multiply a
-    cross-miner plagiarism factor afterward.
+    Performance is measured on two horizons, each the product of profit,
+    shrunk win rate, sample size, and edge (return per sample):
+
+    * 7-day window (weight 0.7): equity now against ``equity_7d_ago``, with
+      the closes of the last 7 days.
+    * all-time EMA (weight 0.3): ``funds_ema_1d`` against initial funds, with
+      every close.
+
+    Raw score is their weighted sum times drawdown, today's risk, idle decay,
+    and originality (strategy-similarity). It is 0 during the first hour after
+    registration and on ruin. The other ``funds_ema_*`` values and
+    ``last_accepted`` are only recorded on the snapshot. ``phi_originality``
+    defaults to 1 here; callers may multiply a cross-miner plagiarism factor
+    afterward.
     """
     initial = initial_funds
     unrealized = equity - initial - realized_pnl
@@ -159,21 +201,23 @@ def compute_components(
 
     closed_n = _count(closed_trade_count)
     win_n = min(_count(winning_trade_count), closed_n)
-    samples = closed_n
-    sample_wins = win_n
-    # Every filled position is one sample. Tiny underwater bags still count.
-    if position_open:
-        samples += 1
-        if unrealized_return > 0:
-            sample_wins += 1
-    win_rate = (sample_wins + WIN_PRIOR_WINS) / (samples + WIN_PRIOR_TRADES)
-    # Soft consistency: shrunk win rate in (0, 1]. No hard zero at 50%.
-    phi_win = win_rate
-    phi_sample = samples / (samples + SAMPLE_PRIOR)
-    phi_pnl = max(pnl, 0.0) / (max(pnl, 0.0) + PNL_HALF)
-    # Anti-churn: many trades with little account progress score near 0.
-    avg_return = max(pnl, 0.0) / max(samples, 1)
-    phi_edge = avg_return / (avg_return + EDGE_HALF)
+    # Rows from an API without the 7-day fields score on lifetime figures.
+    if closed_trade_count_7d is None:
+        closed_7d, win_7d = closed_n, win_n
+    else:
+        closed_7d = _count(closed_trade_count_7d)
+        win_7d = min(_count(winning_trade_count_7d), closed_7d)
+    base_7d = initial if equity_7d_ago is None else equity_7d_ago
+    return_7d = (equity - base_7d) / base_7d if base_7d > 0 else 0.0
+    ema_all_time = initial if funds_ema_1d is None else funds_ema_1d
+    ema_return = (ema_all_time - initial) / initial if initial else 0.0
+
+    open_win = unrealized_return > 0
+    window = _horizon(return_7d, closed_7d, win_7d, position_open, open_win)
+    all_time = _horizon(ema_return, closed_n, win_n, position_open, open_win)
+    performance = (
+        WINDOW_WEIGHT * window["performance"] + EMA_WEIGHT * all_time["performance"]
+    )
 
     drawdown = max(max_risk_percent, drawdown_percent, 0.0) / 100.0
     daily_risk = max(daily_risk_percent, 0.0) / 100.0
@@ -209,10 +253,7 @@ def compute_components(
         raw_score = 0.0
     else:
         raw_score = (
-            phi_pnl
-            * phi_win
-            * phi_sample
-            * phi_edge
+            performance
             * phi_drawdown
             * phi_risk
             * decay
@@ -237,14 +278,27 @@ def compute_components(
         "daily_risk_percent": daily_risk_percent,
         "closed_trade_count": closed_n,
         "winning_trade_count": win_n,
-        "closed_samples": samples,
-        "winning_samples": sample_wins,
-        "win_rate": win_rate,
-        "avg_return": avg_return,
-        "phi_pnl": phi_pnl,
-        "phi_win": phi_win,
-        "phi_sample": phi_sample,
-        "phi_edge": phi_edge,
+        "closed_trade_count_7d": closed_7d,
+        "winning_trade_count_7d": win_7d,
+        "equity_7d_ago": base_7d,
+        "return_7d": return_7d,
+        "ema_return": ema_return,
+        "performance": performance,
+        "performance_7d": window["performance"],
+        "performance_all_time": all_time["performance"],
+        # Factors of the 7-day window; *_all_time are the EMA horizon's.
+        "closed_samples": window["samples"],
+        "winning_samples": window["wins"],
+        "win_rate": window["phi_win"],
+        "avg_return": window["avg_return"],
+        "phi_pnl": window["phi_pnl"],
+        "phi_win": window["phi_win"],
+        "phi_sample": window["phi_sample"],
+        "phi_edge": window["phi_edge"],
+        "phi_pnl_all_time": all_time["phi_pnl"],
+        "phi_win_all_time": all_time["phi_win"],
+        "phi_sample_all_time": all_time["phi_sample"],
+        "phi_edge_all_time": all_time["phi_edge"],
         "phi_drawdown": phi_drawdown,
         "phi_risk": phi_risk,
         "phi_originality": phi_originality,
@@ -347,7 +401,11 @@ def score_miner_performance(
     *,
     now: Optional[datetime] = None,
 ) -> list[MinerScore]:
-    """Score ``GET /v1/miners`` rows. Equity candle history is ignored."""
+    """Score ``GET /v1/miners`` rows.
+
+    ``equity`` is the API's current equity: it already includes open positions,
+    so nothing here fetches them. Equity candle history is ignored.
+    """
     now = now or datetime.now(timezone.utc)
     scored: list[tuple[str, float, MinerScore]] = []
     opens_by_hotkey: dict[str, list] = {}
@@ -388,6 +446,9 @@ def score_miner_performance(
                 idle_since=idle_since,
                 closed_trade_count=_count(item.get("closed_trade_count")),
                 winning_trade_count=_count(item.get("winning_trade_count")),
+                equity_7d_ago=_opt_f(item.get("equity_7d_ago")),
+                closed_trade_count_7d=item.get("closed_trade_count_7d"),
+                winning_trade_count_7d=item.get("winning_trade_count_7d"),
             )
             components["registered_at"] = registered.isoformat()
             components["running_seconds"] = int(item.get("running_seconds") or 0)

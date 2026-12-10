@@ -17,11 +17,11 @@
 
 ## Intro
 
-Tensorader is a Bittensor subnet for simulated algorithmic trading. Miners submit signed position intents to a shared simulation API; the API marks positions to live market feeds and tracks equity. Validators score each miner's live performance locally (`tas-score/1.7.0`) and set on-chain weights. The API publishes the same formula as score snapshots for the dashboard.
+Tensorader is a Bittensor subnet for simulated algorithmic trading. Miners submit signed position intents to a shared simulation API; the API marks positions to live market feeds and tracks equity. Validators score each miner's live performance locally (`tas-score/1.8.0`) and set on-chain weights. The API publishes the same formula as score snapshots for the dashboard.
 
 Positions travel over **signed HTTPS** to the Tensorader API. Neurons target **Bittensor 11** (`SyncClient` + `SetWeights`); the old Axon/Dendrite/Synapse stack is not used.
 
-The simulation contract is versioned (`0.1.0` / scoring `tas-score/1.7.0`). Public API base:
+The simulation contract is versioned (`0.1.0` / scoring `tas-score/1.8.0`). Public API base:
 
 ```text
 https://tensorader.com/api/v1
@@ -84,7 +84,7 @@ pm2 start neurons/validator.py \
     # --subtensor.network test
 ```
 
-The validator loads `API_BASE_URL` from `subnet/.env`, fetches `GET /miners`, and scores those performance rows locally (`tas-score/1.7.0`). The top 21 eligible raw scores are normalized and submitted with `set_weights`; every other UID gets 0. If no miner is eligible, `set_weights` is skipped.
+The validator loads `API_BASE_URL` from `subnet/.env`, fetches `GET /miners`, and scores those performance rows locally (`tas-score/1.8.0`). The top 21 eligible raw scores are normalized and submitted with `set_weights`; every other UID gets 0. If no miner is eligible, `set_weights` is skipped.
 
 
 
@@ -304,28 +304,36 @@ One machine can run multiple miners with different hotkeys (separate processes /
 
 #### Testnet
 
-Testnet can be used for connection testing (`--subtensor.network test`). Point `API_BASE_URL` in `subnet/.env` at a reachable simulation API. Strategy quality is the validator’s local score of API miner performance (`tas-score/1.7.0`).
+Testnet can be used for connection testing (`--subtensor.network test`). Point `API_BASE_URL` in `subnet/.env` at a reachable simulation API. Strategy quality is the validator’s local score of API miner performance (`tas-score/1.8.0`).
 
 ## Scoring
 
-There is no single “best” trading style. The API stores miner actions, status, and performance. Validators fetch `GET /miners`, score locally (`scoring_version = tas-score/1.7.0`), bind by `miner_uid` (fallback: hotkey), then set on-chain weights. The API syncs resulting metagraph incentives back into Mongo as each miner’s `weight`. If scoring finds **zero eligible miners**, validators **skip** `set_weights` (safe no-weight policy). Equity candles (`GET /miners/{id}/candles`) are for the dashboard chart. They are not scoring inputs.
+There is no single “best” trading style. The API stores miner actions, status, and performance. Validators fetch `GET /miners`, score locally (`scoring_version = tas-score/1.8.0`), bind by `miner_uid` (fallback: hotkey), then set on-chain weights. The API syncs resulting metagraph incentives back into Mongo as each miner’s `weight`. If scoring finds **zero eligible miners**, validators **skip** `set_weights` (safe no-weight policy). Equity candles (`GET /miners/{id}/candles`) are for the dashboard chart. They are not scoring inputs.
 
-The raw score is the product of eight factors, each in $[0, 1]$. Any one of them near zero collapses the score.
+Performance $P$ is measured on two horizons: the last $7$ days, which counts most, and an all-time EMA, which counts less. The raw score is $P$ times four penalty factors, each in $[0, 1]$. Any one of them near zero collapses the score.
 
 ```math
-s \;=\; \pi \cdot \omega \cdot \gamma \cdot \varepsilon \cdot \varphi_{\mathrm{dd}} \cdot \varphi_{\mathrm{risk}} \cdot \delta \cdot \varphi_{\mathrm{orig}}
+P \;=\; 0.7\, P_{7\mathrm{d}} + 0.3\, P_{\mathrm{ema}}
+\qquad
+P_h \;=\; \pi_h \cdot \omega_h \cdot \gamma_h \cdot \varepsilon_h
+```
+
+```math
+s \;=\; P \cdot \varphi_{\mathrm{dd}} \cdot \varphi_{\mathrm{risk}} \cdot \delta \cdot \varphi_{\mathrm{orig}}
 ```
 
 $s = 0$ during the first hour after registration, and on ruin. `Tensorader/scoring.py` computes this from `GET /miners`. The API snapshot uses the same function.
 
 ### Inputs
 
-Each miner row supplies the fields the formula reads: `initial_funds`, `equity`, `realized_pnl`, `max_risk_percent`, `drawdown_percent`, `daily_risk_percent`, `registered_at`, `opened_position_count`, `idle_since`, `closed_trade_count`, `winning_trade_count`, and `strategy_opens`. The row also carries `unrealized_pnl`, `balance`, `open_position_count`, `funds_ema_1d`, `funds_ema_1h_9`, `funds_ema_1h_26`, `funds_ema_4h_9`, `funds_ema_4h_26`, `daily_pnl_percent`, and `last_accepted_command_at`. Scoring reads `funds_ema_4h_9` and `funds_ema_4h_26` and stores them with the other EMA fields on the snapshot. They are not extra multipliers in the product above. `funds_ema_1d` is the daily equity EMA kept on the miner. `funds_ema_1h_9` and `funds_ema_1h_26` are EMA 9 and EMA 26 of equity on 1-hour bars. `funds_ema_4h_9` and `funds_ema_4h_26` are the same periods on 4-hour bars, including the bar that is still forming.
+Each miner row supplies the fields the formula reads: `initial_funds`, `equity`, `realized_pnl`, `max_risk_percent`, `drawdown_percent`, `daily_risk_percent`, `registered_at`, `opened_position_count`, `idle_since`, `closed_trade_count`, `winning_trade_count`, `equity_7d_ago`, `closed_trade_count_7d`, `winning_trade_count_7d`, `funds_ema_1d`, and `strategy_opens`. The row also carries `unrealized_pnl`, `balance`, `open_position_count`, `funds_ema_1h_9`, `funds_ema_1h_26`, `funds_ema_4h_9`, `funds_ema_4h_26`, `daily_pnl_percent`, and `last_accepted_command_at`. The 1h and 4h EMAs are stored on the snapshot but do not change the score. `funds_ema_1d` is the equity EMA kept on the miner since registration (1440 one-minute periods); it is the all-time EMA in $P_{\mathrm{ema}}$. Validators read `equity` as the API computes it, open positions included, and never fetch open positions. `funds_ema_1h_9` and `funds_ema_1h_26` are EMA 9 and EMA 26 of equity on 1-hour bars. `funds_ema_4h_9` and `funds_ema_4h_26` are the same periods on 4-hour bars, including the bar that is still forming.
 
 | Symbol | Source |
 | --- | --- |
 | $I$ | `initial_funds`, default $10{,}000$ |
 | $E$ | `equity`, else `current_equity`, else $I$ |
+| $E_{7\mathrm{d}}$ | `equity_7d_ago`: equity when the 7-day window began, or $I$ for a newer book |
+| $M$ | `funds_ema_1d`, default $I$ |
 | $R$ | `realized_pnl`, default $0$ |
 | $U$ | open-book PnL, $E - I - R$ |
 | $a$ | $`\mathrm{now} - \texttt{registered\_at}`$ |
@@ -337,6 +345,7 @@ How a row is read:
 - Percent fields are percent points. $25$ means $`25\%`$ and is divided by $100$ before use.
 - $U$ is recomputed from $E$, $I$, and $R$. The published `unrealized_pnl` is the same quantity and is not read.
 - `balance` is spendable cash after margin locked in opened positions. Equity already includes that PnL, so balance is not scored again.
+- `equity_7d_ago` is checkpointed every 4 hours, so the window is between $7$ days and $7$ days $4$ hours long. `closed_trade_count_7d` and `winning_trade_count_7d` count the closes of the last $7$ days. A row without the 7-day fields (an older API) uses $I$ and the lifetime counts.
 - $n_0$ counts every close, including a scratch. $w_0$ counts closes whose realized PnL after fees, slippage, and funding is positive. Missing counts are $0$.
 - `opened_position_count` is filled positions only. Missing or $0$ means the book is flat. `open_position_count` includes resting orders and does not stop idle decay.
 - `idle_since` falls back to `last_position_closed_at`, then to `registered_at`. It is the last close or liquidation, or registration when the miner has never held a position.
@@ -346,7 +355,13 @@ Exposure still gates orders. A new order is rejected (`exposure_limit`) unless `
 
 ### Return
 
-Lifetime return on initial funds. Profit and loss on the open book are included.
+Each horizon has its own return. Profit and loss on the open book are included. The lifetime $\mathrm{pnl}$ is used only for ruin.
+
+```math
+r_{7\mathrm{d}} = \dfrac{E - E_{7\mathrm{d}}}{E_{7\mathrm{d}}}
+\qquad
+r_{\mathrm{ema}} = \dfrac{M - I}{I}
+```
 
 ```math
 \mathrm{pnl}
@@ -356,16 +371,16 @@ Lifetime return on initial funds. Profit and loss on the open book are included.
 0 & I = 0
 \end{cases}
 \qquad
-\pi
+\pi_h
 =
-\dfrac{\max(\mathrm{pnl},\, 0)}{\max(\mathrm{pnl},\, 0) + 0.25}
+\dfrac{\max(r_h,\, 0)}{\max(r_h,\, 0) + 0.25}
 ```
 
-$\pi$ saturates slowly. A $`+0.10\%`$ account has $\pi \approx 0.004$. A $`+25\%`$ account has $\pi = 0.5$. A $`+30\%`$ account has $\pi \approx 0.545$. Losses do not enter $\pi$; they are handled by $\varphi_{\mathrm{dd}}$, $\varphi_{\mathrm{risk}}$, and ruin.
+$\pi$ saturates slowly. A $`+0.10\%`$ return has $\pi \approx 0.004$. A $`+25\%`$ return has $\pi = 0.5$. A $`+30\%`$ return has $\pi \approx 0.545$. A losing week sets $P_{7\mathrm{d}} = 0$, which leaves at most the $0.3\, P_{\mathrm{ema}}$ part. Losses do not enter $\pi$; they are handled by $\varphi_{\mathrm{dd}}$, $\varphi_{\mathrm{risk}}$, and ruin.
 
 ### Samples and win rate
 
-Closed trades are the sample. A filled position adds one more, counted as a win only when open-book return is positive. That includes bags smaller than $`0.5\%`$ of funds. When $I = 0$ the open-book return is treated as $0$, so the extra sample is a loss.
+Closed trades are the sample: the closes of the last $7$ days for $P_{7\mathrm{d}}$, every close for $P_{\mathrm{ema}}$. $n_0$ and $w_0$ below are that horizon's counts. A filled position adds one more, counted as a win only when open-book return is positive. That includes bags smaller than $`0.5\%`$ of funds. When $I = 0$ the open-book return is treated as $0$, so the extra sample is a loss.
 
 ```math
 (n,\, w)
@@ -382,7 +397,7 @@ Closed trades are the sample. A filled position adds one more, counted as a win 
 \qquad
 \gamma = \dfrac{n}{n + 10}
 \qquad
-\overline{r} = \dfrac{\max(\mathrm{pnl},\, 0)}{\max(n,\, 1)}
+\overline{r} = \dfrac{\max(r_h,\, 0)}{\max(n,\, 1)}
 \qquad
 \varepsilon = \dfrac{\overline{r}}{\overline{r} + 0.001}
 ```
@@ -469,7 +484,7 @@ s
 0 & a < 1\,\mathrm{h} \\[4pt]
 0 & E \le 0 \;\text{ or }\; \mathrm{pnl} \le -1 \\[4pt]
 0 & d > 10\% \\[6pt]
-\pi \cdot \omega \cdot \gamma \cdot \varepsilon \cdot \varphi_{\mathrm{dd}} \cdot \varphi_{\mathrm{risk}} \cdot \delta \cdot \varphi_{\mathrm{orig}} & \text{otherwise}
+P \cdot \varphi_{\mathrm{dd}} \cdot \varphi_{\mathrm{risk}} \cdot \delta \cdot \varphi_{\mathrm{orig}} & \text{otherwise}
 \end{cases}
 ```
 

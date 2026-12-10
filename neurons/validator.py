@@ -5,7 +5,7 @@
 """Tensorader validator — Bittensor 11.
 
 Fetches miner performance from the simulation API, scores locally
-(tas-score/1.5.0), and emits weights via bt.SetWeights.
+(tas-score/1.8.0), and emits weights via bt.SetWeights.
 
 While the API reports ``mining_stop`` (a superadmin reset, until start) the
 validator sets weight 1 on UID 0 and 0 on every other UID: miner emission is
