@@ -12,6 +12,8 @@ from typing import Any, Optional
 from Tensorader.const import (
     BURN_UID,
     MAX_DRAWDOWN_ELIMINATION_PERCENT,
+    MINING_STOP_BURN_WEIGHT,
+    MINING_STOP_OTHERS_WEIGHT,
     SAFE_NO_WEIGHT_POLICY,
     SCORING_VERSION,
     WEIGHTED_TOP_MINERS,
@@ -510,10 +512,16 @@ def mining_stopped(items: list[dict[str, Any]], health: Optional[dict[str, Any]]
 
 
 def plan_burn_weights(n: int, *, burn_uid: int = BURN_UID) -> WeightPlan:
-    """Weight 1 on ``burn_uid`` and 0 on every other UID (mining_stop)."""
+    """mining_stop: 0.99 on ``burn_uid``, 0.01 split equally across every other UID."""
     if not 0 <= burn_uid < n:
         return WeightPlan(uids=[], weights=[], skip_set_weights=True, reason="burn_uid_missing")
-    return WeightPlan(uids=[burn_uid], weights=[1.0], skip_set_weights=False, reason="mining_stop_burn")
+    uids = list(range(n))
+    if n == 1:
+        weights = [1.0]
+    else:
+        share = MINING_STOP_OTHERS_WEIGHT / (n - 1)
+        weights = [MINING_STOP_BURN_WEIGHT if uid == burn_uid else share for uid in uids]
+    return WeightPlan(uids=uids, weights=weights, skip_set_weights=False, reason="mining_stop_burn")
 
 
 def plan_weights_from_scores(

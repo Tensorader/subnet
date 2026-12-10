@@ -37,6 +37,9 @@ MAX_DRAWDOWN_ELIMINATION_PERCENT = 10.0
 # Only the top N eligible miners by raw score get weight; every other UID gets 0.
 WEIGHTED_TOP_MINERS = 21
 SAFE_NO_WEIGHT_POLICY = "skip"  # skip set_weights; keep last on-chain weights
-# While the API reports mining_stop (admin reset, before start), validators set
-# weight 1 on this UID and 0 on every other: 100% of miner emission is burned.
+# While the API reports mining_stop (admin reset, before start), validators put
+# MINING_STOP_BURN_WEIGHT on this UID (burned) and split
+# MINING_STOP_OTHERS_WEIGHT equally across every other UID.
 BURN_UID = 0
+MINING_STOP_BURN_WEIGHT = 0.99
+MINING_STOP_OTHERS_WEIGHT = 0.01

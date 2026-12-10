@@ -8,8 +8,8 @@ Fetches miner performance from the simulation API, scores locally
 (tas-score/1.8.0), and emits weights via bt.SetWeights.
 
 While the API reports ``mining_stop`` (a superadmin reset, until start) the
-validator sets weight 1 on UID 0 and 0 on every other UID: miner emission is
-burned.
+validator sets weight 0.99 on UID 0 (burned) and splits 0.01 equally across
+every other UID.
 
 The API stores actions, status, and performance; validators own scoring.
 The API later syncs resulting on-chain incentives back into Mongo.
@@ -34,7 +34,13 @@ for _path in (_SUBNET_ROOT, _NEURONS_ROOT):
 from Tensorader.chain import ChainNeuron
 from Tensorader.cli import parse_config
 from Tensorader.client import TensoraderAPIClient
-from Tensorader.const import SAFE_NO_WEIGHT_POLICY, VALIDATOR_LOOP_SECONDS
+from Tensorader.const import (
+    BURN_UID,
+    MINING_STOP_BURN_WEIGHT,
+    MINING_STOP_OTHERS_WEIGHT,
+    SAFE_NO_WEIGHT_POLICY,
+    VALIDATOR_LOOP_SECONDS,
+)
 from Tensorader.logging_utils import log, setup_logging
 from Tensorader.scoring import (
     mining_stopped,
@@ -146,13 +152,19 @@ class Validator(ChainNeuron):
         return outcome
 
     def _burn(self) -> str:
-        """mining_stop: weight 1 on BURN_UID, 0 on every other UID."""
+        """mining_stop: 0.99 on BURN_UID, 0.01 split across every other UID."""
         plan = plan_burn_weights(int(self.metagraph.n))
         if plan.skip_set_weights:
             log.warning("mining_stop: burn UID is not in the metagraph; skipping set_weights")
             return plan.reason
         self.scores = scatter_scores(int(self.metagraph.n), plan.uids, plan.weights)
-        log.info("mining_stop: burning emission, weight 1 on uid=%s", plan.uids[0])
+        log.info(
+            "mining_stop: weight %s on uid=%s, %s split across %s other uids",
+            MINING_STOP_BURN_WEIGHT,
+            BURN_UID,
+            MINING_STOP_OTHERS_WEIGHT,
+            len(plan.uids) - 1,
+        )
         outcome = self.set_weights_from_scores()
         if outcome in ("weights_set", "weights_rate_limited"):
             self.save_state()
