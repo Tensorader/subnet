@@ -326,13 +326,13 @@ $s = 0$ during the first hour after registration, and on ruin. `Tensorader/scori
 
 ### Inputs
 
-Each miner row supplies the fields the formula reads: `initial_funds`, `equity`, `realized_pnl`, `max_risk_percent`, `drawdown_percent`, `daily_risk_percent`, `registered_at`, `opened_position_count`, `idle_since`, `closed_trade_count`, `winning_trade_count`, `equity_7d_ago`, `closed_trade_count_7d`, `winning_trade_count_7d`, `funds_ema_1d`, and `strategy_opens`. The row also carries `unrealized_pnl`, `balance`, `open_position_count`, `funds_ema_1h_9`, `funds_ema_1h_26`, `funds_ema_4h_9`, `funds_ema_4h_26`, `daily_pnl_percent`, and `last_accepted_command_at`. The 1h and 4h EMAs are stored on the snapshot but do not change the score. `funds_ema_1d` is the equity EMA kept on the miner since registration (1440 one-minute periods); it is the all-time EMA in $P_{\mathrm{ema}}$. Validators read `equity` as the API computes it, open positions included, and never fetch open positions. `funds_ema_1h_9` and `funds_ema_1h_26` are EMA 9 and EMA 26 of equity on 1-hour bars. `funds_ema_4h_9` and `funds_ema_4h_26` are the same periods on 4-hour bars, including the bar that is still forming.
+Each miner row supplies the fields the formula reads: `initial_funds`, `equity`, `realized_pnl`, `max_risk_percent`, `drawdown_percent`, `daily_risk_percent`, `registered_at`, `opened_position_count`, `idle_since`, `closed_trade_count`, `winning_trade_count`, `equity_15d_ago`, `closed_trade_count_15d`, `winning_trade_count_15d`, `funds_ema_1d`, and `strategy_opens`. The row also carries `unrealized_pnl`, `balance`, `open_position_count`, `funds_ema_1h_9`, `funds_ema_1h_26`, `funds_ema_4h_9`, `funds_ema_4h_26`, `daily_pnl_percent`, and `last_accepted_command_at`. The 1h and 4h EMAs are stored on the snapshot but do not change the score. `funds_ema_1d` is the equity EMA kept on the miner since registration (1440 one-minute periods); it is the all-time EMA in $P_{\mathrm{ema}}$. Validators read `equity` as the API computes it, open positions included, and never fetch open positions. `funds_ema_1h_9` and `funds_ema_1h_26` are EMA 9 and EMA 26 of equity on 1-hour bars. `funds_ema_4h_9` and `funds_ema_4h_26` are the same periods on 4-hour bars, including the bar that is still forming.
 
 | Symbol | Source |
 | --- | --- |
 | $I$ | `initial_funds`, default $10{,}000$ |
 | $E$ | `equity`, else `current_equity`, else $I$ |
-| $E_{15\mathrm{d}}$ | `equity_7d_ago`: equity when the 15-day window began, or $I$ for a newer book |
+| $E_{15\mathrm{d}}$ | `equity_15d_ago`: equity when the 15-day window began, or $I$ for a newer book |
 | $M$ | `funds_ema_1d`, default $I$ |
 | $R$ | `realized_pnl`, default $0$ |
 | $U$ | open-book PnL, $E - I - R$ |
@@ -345,7 +345,7 @@ How a row is read:
 - Percent fields are percent points. $25$ means $`25\%`$ and is divided by $100$ before use.
 - $U$ is recomputed from $E$, $I$, and $R$. The published `unrealized_pnl` is the same quantity and is not read.
 - `balance` is spendable cash after margin locked in opened positions. Equity already includes that PnL, so balance is not scored again.
-- `equity_7d_ago` is checkpointed every 4 hours, so the window is between $15$ days and $15$ days $4$ hours long. `closed_trade_count_7d` and `winning_trade_count_7d` count the closes of the last $15$ days. A row without these fields (an older API) uses $I$ and the lifetime counts.
+- `equity_15d_ago` is checkpointed every 4 hours, so the window is between $15$ days and $15$ days $4$ hours long. `closed_trade_count_15d` and `winning_trade_count_15d` count the closes of the last $15$ days. The previous names `equity_7d_ago`, `closed_trade_count_7d`, and `winning_trade_count_7d` are still read. A row without either set of fields uses $I$ and the lifetime counts.
 - $n_0$ counts every close, including a scratch. $w_0$ counts closes whose realized PnL after fees, slippage, and funding is positive. Missing counts are $0$.
 - `opened_position_count` is filled positions only. Missing or $0$ means the book is flat. `open_position_count` includes resting orders and does not stop idle decay.
 - `idle_since` falls back to `last_position_closed_at`, then to `registered_at`. It is the last close or liquidation, or registration when the miner has never held a position.

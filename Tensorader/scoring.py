@@ -77,6 +77,13 @@ def _opt_f(value: Any) -> Optional[float]:
     return None if value is None or value == "" else _f(value)
 
 
+def _window_value(item: dict[str, Any], name: str, previous: str) -> Any:
+    """Read a 15-day window field, accepting the previous ``*_7d`` wire name."""
+    if item.get(name) is not None:
+        return item[name]
+    return item.get(previous)
+
+
 def _miner_ema(item: dict[str, Any], fallback: float, *keys: str) -> float:
     """Read a funds EMA, accepting the previous ``ema_*`` field name."""
     for key in keys:
@@ -167,9 +174,9 @@ def compute_components(
     idle_since: Optional[datetime] = None,
     closed_trade_count: int = 0,
     winning_trade_count: int = 0,
-    equity_7d_ago: Optional[float] = None,
-    closed_trade_count_7d: Optional[int] = None,
-    winning_trade_count_7d: Optional[int] = None,
+    equity_15d_ago: Optional[float] = None,
+    closed_trade_count_15d: Optional[int] = None,
+    winning_trade_count_15d: Optional[int] = None,
 ) -> dict[str, Any]:
     """Score one miner from account performance, not from an equity-bar series.
 
@@ -178,7 +185,7 @@ def compute_components(
     Performance is measured on two horizons, each the product of profit,
     shrunk win rate, sample size, and edge (return per sample):
 
-    * 15-day window (weight 0.7): equity now against ``equity_7d_ago``, with
+    * 15-day window (weight 0.7): equity now against ``equity_15d_ago``, with
       the closes of the last 15 days.
     * all-time EMA (weight 0.3): ``funds_ema_1d`` against initial funds, with
       every close.
@@ -203,19 +210,19 @@ def compute_components(
 
     closed_n = _count(closed_trade_count)
     win_n = min(_count(winning_trade_count), closed_n)
-    # Rows from an API without the 7-day fields score on lifetime figures.
-    if closed_trade_count_7d is None:
-        closed_7d, win_7d = closed_n, win_n
+    # Rows that omit the 15-day fields score on lifetime figures.
+    if closed_trade_count_15d is None:
+        closed_15d, win_15d = closed_n, win_n
     else:
-        closed_7d = _count(closed_trade_count_7d)
-        win_7d = min(_count(winning_trade_count_7d), closed_7d)
-    base_7d = initial if equity_7d_ago is None else equity_7d_ago
-    return_7d = (equity - base_7d) / base_7d if base_7d > 0 else 0.0
+        closed_15d = _count(closed_trade_count_15d)
+        win_15d = min(_count(winning_trade_count_15d), closed_15d)
+    base_15d = initial if equity_15d_ago is None else equity_15d_ago
+    return_15d = (equity - base_15d) / base_15d if base_15d > 0 else 0.0
     ema_all_time = initial if funds_ema_1d is None else funds_ema_1d
     ema_return = (ema_all_time - initial) / initial if initial else 0.0
 
     open_win = unrealized_return > 0
-    window = _horizon(return_7d, closed_7d, win_7d, position_open, open_win)
+    window = _horizon(return_15d, closed_15d, win_15d, position_open, open_win)
     all_time = _horizon(ema_return, closed_n, win_n, position_open, open_win)
     performance = (
         WINDOW_WEIGHT * window["performance"] + EMA_WEIGHT * all_time["performance"]
@@ -280,13 +287,13 @@ def compute_components(
         "daily_risk_percent": daily_risk_percent,
         "closed_trade_count": closed_n,
         "winning_trade_count": win_n,
-        "closed_trade_count_7d": closed_7d,
-        "winning_trade_count_7d": win_7d,
-        "equity_7d_ago": base_7d,
-        "return_7d": return_7d,
+        "closed_trade_count_15d": closed_15d,
+        "winning_trade_count_15d": win_15d,
+        "equity_15d_ago": base_15d,
+        "return_15d": return_15d,
         "ema_return": ema_return,
         "performance": performance,
-        "performance_7d": window["performance"],
+        "performance_15d": window["performance"],
         "performance_all_time": all_time["performance"],
         # Factors of the 15-day window; *_all_time are the EMA horizon's.
         "closed_samples": window["samples"],
@@ -448,9 +455,13 @@ def score_miner_performance(
                 idle_since=idle_since,
                 closed_trade_count=_count(item.get("closed_trade_count")),
                 winning_trade_count=_count(item.get("winning_trade_count")),
-                equity_7d_ago=_opt_f(item.get("equity_7d_ago")),
-                closed_trade_count_7d=item.get("closed_trade_count_7d"),
-                winning_trade_count_7d=item.get("winning_trade_count_7d"),
+                equity_15d_ago=_opt_f(_window_value(item, "equity_15d_ago", "equity_7d_ago")),
+                closed_trade_count_15d=_window_value(
+                    item, "closed_trade_count_15d", "closed_trade_count_7d"
+                ),
+                winning_trade_count_15d=_window_value(
+                    item, "winning_trade_count_15d", "winning_trade_count_7d"
+                ),
             )
             components["registered_at"] = registered.isoformat()
             components["running_seconds"] = int(item.get("running_seconds") or 0)
