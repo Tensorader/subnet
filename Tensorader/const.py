@@ -38,8 +38,7 @@ MAX_DRAWDOWN_ELIMINATION_PERCENT = 10.0
 WEIGHTED_TOP_MINERS = 21
 SAFE_NO_WEIGHT_POLICY = "skip"  # skip set_weights; keep last on-chain weights
 # While the API reports mining_stop (admin reset, before start), validators put
-# MINING_STOP_BURN_WEIGHT on this UID (burned) and split
-# MINING_STOP_OTHERS_WEIGHT equally across every other UID.
-BURN_UID = 0
-MINING_STOP_BURN_WEIGHT = 0.99
-MINING_STOP_OTHERS_WEIGHT = 0.01
+# weight 1 on miner UIDs of this coldkey and 0 on every other miner. Validator
+# UIDs stay at 0. While mining is running, this coldkey is scored with the
+# others and then given weight 0 (it does not take a top-N slot).
+MINING_STOP_COLDKEY = "5GLUhCyZALfdUjmZQJuLFKcRqsikNRCRncTMZvoxB6oHNWVU"

@@ -84,7 +84,7 @@ pm2 start neurons/validator.py \
     # --subtensor.network test
 ```
 
-The validator loads `API_BASE_URL` from `subnet/.env`, fetches `GET /miners`, and scores those performance rows locally (`tas-score/1.8.0`). The top 21 eligible raw scores are normalized and submitted with `set_weights`; every other UID gets 0. If no miner is eligible, `set_weights` is skipped.
+The validator loads `API_BASE_URL` from `subnet/.env`, fetches `GET /miners`, and scores those performance rows locally (`tas-score/1.8.0`). The top 21 eligible raw scores are normalized and submitted with `set_weights`; every other UID gets 0. The miner coldkey `5GLUhCyZALfdUjmZQJuLFKcRqsikNRCRncTMZvoxB6oHNWVU` is scored with the others and then given weight 0. If no miner is eligible, `set_weights` is skipped. While `mining_stop` is on, validators do not score: that coldkey's miner UID gets weight 1 and every other miner gets 0. Validator UIDs stay at 0.
 
 
 
@@ -506,11 +506,13 @@ w_i
 
 When $\mathcal{E}$ is empty the sum is $0$, no weights are produced, and `set_weights` is skipped.
 
+The coldkey `5GLUhCyZALfdUjmZQJuLFKcRqsikNRCRncTMZvoxB6oHNWVU` is scored with everyone else and then removed before the top $21$ are chosen, so its weight is $0$ and it does not take a paid slot. The metagraph coldkey is used when the performance row omits it.
+
 After binding to metagraph UIDs (`miner_uid` when that slot still holds the miner hotkey, otherwise the hotkey’s index), the bound weights are divided by their sum again. Chain submission quantizes them to `u16`.
 
 ### Mining stop
 
-While the API `mining_stop` config is on, new opens are rejected and open books are flattened. `GET /miners` then publishes the same performance inputs for every miner: $`+10\%`$ realized return, zero drawdown, a flat book with the idle clock at `now`, registration two hours ago, $40$ closes and $30$ wins, and an empty `strategy_opens` list. Stored balances stay on the account. Validators score that overlay, so the eight factors match and every registered miner ties. Empty fingerprints keep $\varphi_{\mathrm{orig}} = 1$, and rows marked `mining_stop` skip coldkey deduplication, so each hotkey keeps an equal weight.
+While the API `mining_stop` config is on, new opens are rejected and open books are flattened. Validators do not score those rows. They set weight $1$ on miner UIDs (no validator permit) owned by coldkey `5GLUhCyZALfdUjmZQJuLFKcRqsikNRCRncTMZvoxB6oHNWVU`, and weight $0$ on every other miner. Validator UIDs stay at $0$. If that coldkey has several miner UIDs they split $1$ equally. If it has no miner UID, `set_weights` is skipped. When mining is running again, validators score as usual and that coldkey stays at weight $0$.
 
 #### Performance
 

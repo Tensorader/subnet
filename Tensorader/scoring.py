@@ -10,10 +10,8 @@ from decimal import Decimal
 from typing import Any, Optional
 
 from Tensorader.const import (
-    BURN_UID,
     MAX_DRAWDOWN_ELIMINATION_PERCENT,
-    MINING_STOP_BURN_WEIGHT,
-    MINING_STOP_OTHERS_WEIGHT,
+    MINING_STOP_COLDKEY,
     SAFE_NO_WEIGHT_POLICY,
     SCORING_VERSION,
     WEIGHTED_TOP_MINERS,
@@ -405,15 +403,23 @@ def allocate_weights(
     return {h: s / total for h, s in eligible}
 
 
+def is_reserved_coldkey(coldkey: str) -> bool:
+    """True for the coldkey that never receives weight while mining is running."""
+    return coldkey == MINING_STOP_COLDKEY
+
+
 def score_miner_performance(
     items: list[dict[str, Any]],
     *,
     now: Optional[datetime] = None,
+    coldkey_by_hotkey: Optional[dict[str, str]] = None,
 ) -> list[MinerScore]:
     """Score ``GET /v1/miners`` rows.
 
     ``equity`` is the API's current equity: it already includes open positions,
     so nothing here fetches them. Equity candle history is ignored.
+    ``coldkey_by_hotkey`` is the metagraph coldkey for each hotkey. The
+    reserved coldkey keeps its raw score and receives weight 0.
     """
     now = now or datetime.now(timezone.utc)
     scored: list[tuple[str, float, MinerScore]] = []
@@ -467,7 +473,10 @@ def score_miner_performance(
             components["running_seconds"] = int(item.get("running_seconds") or 0)
             components["open_position_count"] = int(item.get("open_position_count") or 0)
             components["opened_position_count"] = int(item.get("opened_position_count") or 0)
-            components["coldkey"] = str(item.get("coldkey") or "")
+            # Chain coldkey wins when the metagraph has this hotkey. The
+            # reserved coldkey is zeroed from that identity, not a stale row.
+            chain_coldkey = str((coldkey_by_hotkey or {}).get(hotkey) or "")
+            components["coldkey"] = chain_coldkey or str(item.get("coldkey") or "")
             components["mining_stop"] = bool(item.get("mining_stop"))
             # The API flags eliminated miners too. Trust the flag even if this
             # row's drawdown fields were reset (it is permanent on the API side).
@@ -503,13 +512,22 @@ def score_miner_performance(
 
     apply_originality_penalties(scored, opens_by_hotkey, trusted)
     mark_coldkey_duplicates(scored)
+    # The reserved coldkey is scored with everyone else, then paid nothing,
+    # and it does not occupy one of the top-N slots.
     weights = allocate_weights(
-        [(h, s) for h, s, row in scored if s > 0 and row.reason is None]
+        [
+            (h, s)
+            for h, s, row in scored
+            if s > 0
+            and row.reason is None
+            and not is_reserved_coldkey(str(row.components.get("coldkey") or ""))
+        ]
     )
     out: list[MinerScore] = []
     for hotkey, raw, row in scored:
-        row.weight = float(weights.get(hotkey, 0.0))
-        row.eligible = raw > 0 and row.reason is None
+        reserved = is_reserved_coldkey(str(row.components.get("coldkey") or ""))
+        row.weight = 0.0 if reserved else float(weights.get(hotkey, 0.0))
+        row.eligible = (not reserved) and raw > 0 and row.reason is None
         out.append(row)
     out.sort(key=lambda r: (-r.raw_score, r.hotkey))
     return out
@@ -522,17 +540,42 @@ def mining_stopped(items: list[dict[str, Any]], health: Optional[dict[str, Any]]
     return any(isinstance(item, dict) and item.get("mining_stop") is True for item in items)
 
 
-def plan_burn_weights(n: int, *, burn_uid: int = BURN_UID) -> WeightPlan:
-    """mining_stop: 0.99 on ``burn_uid``, 0.01 split equally across every other UID."""
-    if not 0 <= burn_uid < n:
-        return WeightPlan(uids=[], weights=[], skip_set_weights=True, reason="burn_uid_missing")
-    uids = list(range(n))
-    if n == 1:
-        weights = [1.0]
-    else:
-        share = MINING_STOP_OTHERS_WEIGHT / (n - 1)
-        weights = [MINING_STOP_BURN_WEIGHT if uid == burn_uid else share for uid in uids]
-    return WeightPlan(uids=uids, weights=weights, skip_set_weights=False, reason="mining_stop_burn")
+def plan_mining_stop_weights(
+    neurons: list[Any],
+    *,
+    coldkey: str = MINING_STOP_COLDKEY,
+) -> WeightPlan:
+    """mining_stop: weight 1 on miner UIDs of ``coldkey``, 0 on every other miner.
+
+    ``neurons`` are metagraph neurons (``uid``, ``coldkey``, ``validator_permit``).
+    A neuron with a validator permit is not a miner, so it stays at 0 even when
+    it shares ``coldkey``. Several miner UIDs on that coldkey split 1 equally.
+    If none are registered, ``set_weights`` is skipped.
+    """
+    miner_uids: list[int] = []
+    for neuron in neurons:
+        if bool(getattr(neuron, "validator_permit", False)):
+            continue
+        if str(getattr(neuron, "coldkey", "") or "") != coldkey:
+            continue
+        uid = int(neuron.uid)
+        if uid not in miner_uids:
+            miner_uids.append(uid)
+    miner_uids.sort()
+    if not miner_uids:
+        return WeightPlan(
+            uids=[],
+            weights=[],
+            skip_set_weights=True,
+            reason="mining_stop_miner_missing",
+        )
+    share = 1.0 / len(miner_uids)
+    return WeightPlan(
+        uids=miner_uids,
+        weights=[share] * len(miner_uids),
+        skip_set_weights=False,
+        reason="mining_stop",
+    )
 
 
 def plan_weights_from_scores(
@@ -540,6 +583,7 @@ def plan_weights_from_scores(
     hotkeys: list[str],
     *,
     policy: str = SAFE_NO_WEIGHT_POLICY,
+    coldkeys: Optional[list[str]] = None,
 ) -> WeightPlan:
     index = {hk: i for i, hk in enumerate(hotkeys)}
     bound: list[tuple[int, float]] = []
@@ -556,6 +600,14 @@ def plan_weights_from_scores(
         if uid is None and row.hotkey in index:
             uid = index[row.hotkey]
         if uid is None or uid in seen:
+            continue
+        # Chain coldkey is authoritative: a reserved miner stays at weight 0
+        # even if the performance row omitted it.
+        if (
+            coldkeys is not None
+            and uid < len(coldkeys)
+            and is_reserved_coldkey(str(coldkeys[uid] or ""))
+        ):
             continue
         seen.add(uid)
         bound.append((uid, row.weight))

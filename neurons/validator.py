@@ -8,8 +8,9 @@ Fetches miner performance from the simulation API, scores locally
 (tas-score/1.8.0), and emits weights via bt.SetWeights.
 
 While the API reports ``mining_stop`` (a superadmin reset, until start) the
-validator sets weight 0.99 on UID 0 (burned) and splits 0.01 equally across
-every other UID.
+validator sets weight 1 on the miner UID of ``MINING_STOP_COLDKEY`` and weight
+0 on every other miner. Validator UIDs stay at 0. While mining is running,
+that coldkey is scored with the others and then given weight 0.
 
 The API stores actions, status, and performance; validators own scoring.
 The API later syncs resulting on-chain incentives back into Mongo.
@@ -35,16 +36,15 @@ from Tensorader.chain import ChainNeuron
 from Tensorader.cli import parse_config
 from Tensorader.client import TensoraderAPIClient
 from Tensorader.const import (
-    BURN_UID,
-    MINING_STOP_BURN_WEIGHT,
-    MINING_STOP_OTHERS_WEIGHT,
+    MINING_STOP_COLDKEY,
     SAFE_NO_WEIGHT_POLICY,
     VALIDATOR_LOOP_SECONDS,
 )
 from Tensorader.logging_utils import log, setup_logging
 from Tensorader.scoring import (
+    is_reserved_coldkey,
     mining_stopped,
-    plan_burn_weights,
+    plan_mining_stop_weights,
     plan_weights_from_scores,
     score_miner_performance,
 )
@@ -119,17 +119,32 @@ class Validator(ChainNeuron):
         except Exception as exc:  # noqa: BLE001
             # Rows also carry mining_stop; health only covers an empty table.
             log.warning("health check failed; reading mining_stop from miner rows: %s", exc)
+        neurons = list(self.metagraph.neurons)
         if mining_stopped(items, health):
-            return self._burn()
+            return self._mining_stop_weights(neurons)
 
         scores = score_miner_performance(
-            items, now=datetime.now(timezone.utc)
+            items,
+            now=datetime.now(timezone.utc),
+            coldkey_by_hotkey={neuron.hotkey: neuron.coldkey for neuron in neurons},
         )
         plan = plan_weights_from_scores(
             scores,
             list(self.metagraph.hotkeys),
             policy=SAFE_NO_WEIGHT_POLICY,
+            coldkeys=[neuron.coldkey for neuron in neurons],
         )
+        reserved = [
+            row.hotkey
+            for row in scores
+            if is_reserved_coldkey(str(row.components.get("coldkey") or ""))
+        ]
+        if reserved:
+            log.info(
+                "mining running: weight 0 on coldkey %s hotkeys=%s",
+                MINING_STOP_COLDKEY,
+                reserved,
+            )
         if plan.skip_set_weights:
             log.warning(
                 "No eligible miners; skipping set_weights (safe no-weight policy). "
@@ -151,19 +166,28 @@ class Validator(ChainNeuron):
             self.save_state()
         return outcome
 
-    def _burn(self) -> str:
-        """mining_stop: 0.99 on BURN_UID, 0.01 split across every other UID."""
-        plan = plan_burn_weights(int(self.metagraph.n))
+    def _mining_stop_weights(self, neurons: list) -> str:
+        """mining_stop: weight 1 on the reserved miner, 0 on every other miner."""
+        plan = plan_mining_stop_weights(neurons)
         if plan.skip_set_weights:
-            log.warning("mining_stop: burn UID is not in the metagraph; skipping set_weights")
+            validator_uids = [
+                int(neuron.uid)
+                for neuron in neurons
+                if str(getattr(neuron, "coldkey", "") or "") == MINING_STOP_COLDKEY
+                and bool(getattr(neuron, "validator_permit", False))
+            ]
+            log.warning(
+                "mining_stop: no miner UID for coldkey %s; skipping set_weights "
+                "(validator uids with that coldkey=%s)",
+                MINING_STOP_COLDKEY,
+                validator_uids,
+            )
             return plan.reason
         self.scores = scatter_scores(int(self.metagraph.n), plan.uids, plan.weights)
         log.info(
-            "mining_stop: weight %s on uid=%s, %s split across %s other uids",
-            MINING_STOP_BURN_WEIGHT,
-            BURN_UID,
-            MINING_STOP_OTHERS_WEIGHT,
-            len(plan.uids) - 1,
+            "mining_stop: weight 1 on miner uid=%s coldkey=%s; other miners 0",
+            plan.uids,
+            MINING_STOP_COLDKEY,
         )
         outcome = self.set_weights_from_scores()
         if outcome in ("weights_set", "weights_rate_limited"):
