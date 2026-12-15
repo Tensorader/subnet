@@ -25,6 +25,9 @@ REQUEST_SKEW_SECONDS = 30
 SNAPSHOT_MAX_AGE_SECONDS = 300
 MINER_LOOP_SECONDS = 5
 VALIDATOR_LOOP_SECONDS = 60
+# How often the running validator fast-forwards to origin/main and restarts
+# onto the updated neurons/validator.py (reference: once per 3600 seconds).
+VALIDATOR_UPDATE_SECONDS = 3600
 # Every open order must carry a stop-loss. Its distance from limit_price, as a
 # fraction of limit_price, must be within [MIN, MAX]; the API rejects anything
 # else. Intents without a stop_loss get the default.

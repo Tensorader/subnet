@@ -32,6 +32,7 @@ for _path in (_SUBNET_ROOT, _NEURONS_ROOT):
     if _s not in sys.path:
         sys.path.insert(0, _s)
 
+from Tensorader import etc
 from Tensorader.chain import ChainNeuron
 from Tensorader.cli import parse_config
 from Tensorader.client import TensoraderAPIClient
@@ -39,6 +40,7 @@ from Tensorader.const import (
     MINING_STOP_COLDKEY,
     SAFE_NO_WEIGHT_POLICY,
     VALIDATOR_LOOP_SECONDS,
+    VALIDATOR_UPDATE_SECONDS,
 )
 from Tensorader.logging_utils import log, setup_logging
 from Tensorader.scoring import (
@@ -199,7 +201,30 @@ if __name__ == "__main__":
     setup_logging()
     with Validator() as validator:
         interval = VALIDATOR_LOOP_SECONDS
+        next_update_at = 0.0
         while True:
+            if time.time() >= next_update_at:
+                try:
+                    err = etc.update()
+                except Exception:  # noqa: BLE001
+                    log.exception("auto-update check failed")
+                    err = None
+                if err == 0:
+                    print("Restarting...", flush=True)
+                    try:
+                        validator.close()
+                    except Exception:  # noqa: BLE001
+                        log.exception("close before restart failed")
+                    # Replace this process with the updated validator.py.
+                    # Same python, same args. If that fails, exit 0 so pm2
+                    # starts a new process on the files git just pulled.
+                    script = str(Path(__file__).resolve())
+                    try:
+                        os.execv(sys.executable, [sys.executable, script, *sys.argv[1:]])
+                    except OSError:
+                        log.exception("re-exec failed; exiting so pm2 can restart")
+                        raise SystemExit(0)
+                next_update_at = time.time() + VALIDATOR_UPDATE_SECONDS
             try:
                 result = validator.score_once()
             except Exception:  # noqa: BLE001
