@@ -8,8 +8,8 @@ Fetches miner performance from the simulation API, scores locally
 (tas-score/1.8.0), and emits weights via bt.SetWeights.
 
 While the API reports ``mining_stop`` (a superadmin reset, until start) the
-validator sets weight 1 on the miner UID of ``MINING_STOP_COLDKEY`` and weight
-0 on every other miner. Validator UIDs stay at 0. While mining is running,
+validator sets weight 1 on every UID of ``MINING_STOP_COLDKEY``, miner or
+validator permit, and weight 0 on every other UID. While mining is running,
 that coldkey is scored with the others and then given weight 0.
 
 The API stores actions, status, and performance; validators own scoring.
@@ -169,25 +169,17 @@ class Validator(ChainNeuron):
         return outcome
 
     def _mining_stop_weights(self, neurons: list) -> str:
-        """mining_stop: weight 1 on the reserved miner, 0 on every other miner."""
+        """mining_stop: weight 1 on every UID of the reserved coldkey."""
         plan = plan_mining_stop_weights(neurons)
         if plan.skip_set_weights:
-            validator_uids = [
-                int(neuron.uid)
-                for neuron in neurons
-                if str(getattr(neuron, "coldkey", "") or "") == MINING_STOP_COLDKEY
-                and bool(getattr(neuron, "validator_permit", False))
-            ]
             log.warning(
-                "mining_stop: no miner UID for coldkey %s; skipping set_weights "
-                "(validator uids with that coldkey=%s)",
+                "mining_stop: no UID for coldkey %s; skipping set_weights",
                 MINING_STOP_COLDKEY,
-                validator_uids,
             )
             return plan.reason
         self.scores = scatter_scores(int(self.metagraph.n), plan.uids, plan.weights)
         log.info(
-            "mining_stop: weight 1 on miner uid=%s coldkey=%s; other miners 0",
+            "mining_stop: weight 1 on uid=%s coldkey=%s; other uids 0",
             plan.uids,
             MINING_STOP_COLDKEY,
         )

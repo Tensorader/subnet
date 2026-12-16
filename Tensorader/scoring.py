@@ -545,34 +545,32 @@ def plan_mining_stop_weights(
     *,
     coldkey: str = MINING_STOP_COLDKEY,
 ) -> WeightPlan:
-    """mining_stop: weight 1 on miner UIDs of ``coldkey``, 0 on every other miner.
+    """mining_stop: weight 1 on every UID of ``coldkey``, 0 on every other UID.
 
-    ``neurons`` are metagraph neurons (``uid``, ``coldkey``, ``validator_permit``).
-    A neuron with a validator permit is not a miner, so it stays at 0 even when
-    it shares ``coldkey``. Several miner UIDs on that coldkey split 1 equally.
-    If none are registered, ``set_weights`` is skipped.
+    ``neurons`` are metagraph neurons (``uid``, ``coldkey``). Validator permit
+    is ignored for this coldkey: a validator UID on it is paid the same as a
+    miner UID. Several UIDs on that coldkey split 1 equally. If none are
+    registered, ``set_weights`` is skipped.
     """
-    miner_uids: list[int] = []
+    paid_uids: list[int] = []
     for neuron in neurons:
-        if bool(getattr(neuron, "validator_permit", False)):
-            continue
         if str(getattr(neuron, "coldkey", "") or "") != coldkey:
             continue
         uid = int(neuron.uid)
-        if uid not in miner_uids:
-            miner_uids.append(uid)
-    miner_uids.sort()
-    if not miner_uids:
+        if uid not in paid_uids:
+            paid_uids.append(uid)
+    paid_uids.sort()
+    if not paid_uids:
         return WeightPlan(
             uids=[],
             weights=[],
             skip_set_weights=True,
             reason="mining_stop_miner_missing",
         )
-    share = 1.0 / len(miner_uids)
+    share = 1.0 / len(paid_uids)
     return WeightPlan(
-        uids=miner_uids,
-        weights=[share] * len(miner_uids),
+        uids=paid_uids,
+        weights=[share] * len(paid_uids),
         skip_set_weights=False,
         reason="mining_stop",
     )

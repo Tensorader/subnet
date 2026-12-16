@@ -84,7 +84,7 @@ pm2 start neurons/validator.py \
     # --subtensor.network test
 ```
 
-The validator loads `API_BASE_URL` from `subnet/.env`, fetches `GET /miners`, and scores those performance rows locally (`tas-score/1.8.0`). The top 21 eligible raw scores are normalized and submitted with `set_weights`; every other UID gets 0. The miner coldkey `5GLUhCyZALfdUjmZQJuLFKcRqsikNRCRncTMZvoxB6oHNWVU` is scored with the others and then given weight 0. If no miner is eligible, `set_weights` is skipped. While `mining_stop` is on, validators do not score: that coldkey's miner UID gets weight 1 and every other miner gets 0. Validator UIDs stay at 0.
+The validator loads `API_BASE_URL` from `subnet/.env`, fetches `GET /miners`, and scores those performance rows locally (`tas-score/1.8.0`). The top 21 eligible raw scores are normalized and submitted with `set_weights`; every other UID gets 0. The miner coldkey `5GLUhCyZALfdUjmZQJuLFKcRqsikNRCRncTMZvoxB6oHNWVU` is scored with the others and then given weight 0. If no miner is eligible, `set_weights` is skipped. While `mining_stop` is on, validators do not score: every UID of that coldkey gets weight 1 (split equally when there are several), whether or not it has a validator permit, and every other UID gets 0.
 
 
 
@@ -512,7 +512,7 @@ After binding to metagraph UIDs (`miner_uid` when that slot still holds the mine
 
 ### Mining stop
 
-While the API `mining_stop` config is on, new opens are rejected and open books are flattened. Validators do not score those rows. They set weight $1$ on miner UIDs (no validator permit) owned by coldkey `5GLUhCyZALfdUjmZQJuLFKcRqsikNRCRncTMZvoxB6oHNWVU`, and weight $0$ on every other miner. Validator UIDs stay at $0$. If that coldkey has several miner UIDs they split $1$ equally. If it has no miner UID, `set_weights` is skipped. When mining is running again, validators score as usual and that coldkey stays at weight $0$.
+While the API `mining_stop` config is on, new opens are rejected and open books are flattened. Validators do not score those rows. They set weight $1$ on every UID owned by coldkey `5GLUhCyZALfdUjmZQJuLFKcRqsikNRCRncTMZvoxB6oHNWVU`, including UIDs with a validator permit, and weight $0$ on every other UID. If that coldkey has several UIDs they split $1$ equally. If it has no UID, `set_weights` is skipped. When mining is running again, validators score as usual and that coldkey stays at weight $0$.
 
 #### Performance
 
